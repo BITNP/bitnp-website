@@ -24,6 +24,7 @@ body {
   --bg-rgb: 255, 253, 241;
   --accent: rgb(255, 150, 68);
   --accent-rgb: 255, 150, 68;
+  --matrix-cell-on: rgb(255, 150, 68);
 
   --text: #222222;
   --text-rgb: 34, 34, 34;

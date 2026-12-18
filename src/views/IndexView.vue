@@ -107,7 +107,7 @@ onBeforeUnmount(() => {
   position: relative;
   min-height: 100vh;
   isolation: isolate;
-  background: rgba(var(--bg-rgb), 0.68);
+  background: var(--bg);
 }
 
 .matrix-global {
