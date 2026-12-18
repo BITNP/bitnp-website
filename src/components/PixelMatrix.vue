@@ -14,6 +14,8 @@
       :data-lit-count="pixelMatrix.litCount"
       :data-solve-cheats="solveCheatCount"
       :data-solve-operations="solveOperationCount"
+      :data-solution-count="solutionPlaybackCount"
+      :data-solution-playing="isSolutionPlaying"
       @pointermove="handleGridPointerMove"
       @pointerleave="handleGridPointerLeave"
       @keydown="handleGridKeydown"
@@ -36,13 +38,14 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { CSSProperties } from "vue";
 import {
-  createRandomCrossBrushOperations,
+  createRandomDisturbanceOperations,
   scheduleOperationsFromCenter,
-  solvePixelMatrix,
+  solvePixelMatrixWithLeftEdgePerturbations,
   usePixelMatrixStore,
 } from "@/store/pixelMatrix";
 import type {
   PixelChange,
+  PixelMatrixDisturbanceMode,
   PixelMatrixOperation,
   PixelMatrixScheduledOperation,
   PixelState,
@@ -52,7 +55,9 @@ interface PixelMatrixProps {
   ariaLabel?: string;
   autoSolve?: boolean;
   columns: number;
+  disturbanceMode?: PixelMatrixDisturbanceMode;
   initialPattern: readonly string[];
+  recoveryDelayMs?: number;
   solveDurationMs?: number;
 }
 
@@ -63,12 +68,10 @@ interface PixelMatrixExposed {
 
 interface PixelMatrixDisturbanceSnapshot {
   column: number;
-  expiresAt: number;
   row: number;
 }
 
-interface DisturbanceRecord extends PixelMatrixDisturbanceSnapshot {
-  index: number;
+interface DisturbanceRecoveryRecord extends PixelMatrixDisturbanceSnapshot {
   operations: readonly PixelMatrixOperation[];
   timeoutId: number;
 }
@@ -87,9 +90,7 @@ interface CanvasLayout {
 }
 
 interface MatrixPalette {
-  background: string;
   border: string;
-  cellOff: string;
   cellOn: string;
   cursor: string;
 }
@@ -110,13 +111,15 @@ interface FlipAnimation {
 }
 
 interface SolutionPlayback {
+  cheatCount: number;
   nextIndex: number;
+  operationCount: number;
   operations: readonly PixelMatrixScheduledOperation[];
   startedAt: number;
 }
 
 const FLIP_DURATION_MS = 280;
-const DISTURBANCE_RECOVERY_DELAY_MS = 2000;
+const DEFAULT_RECOVERY_DELAY_MS = 500;
 const DISTURBANCE_BRUSH_RADIUS = 2;
 const DISTURBANCE_BRUSH_SIZE = DISTURBANCE_BRUSH_RADIUS * 2 + 1;
 const SOLUTION_START_DELAY_MS = 320;
@@ -127,9 +130,7 @@ const FRAME_INTERVAL_MS = 1000 / TARGET_FPS;
 const FRAME_INTERVAL_TOLERANCE_MS = 2;
 
 const DEFAULT_PALETTE: MatrixPalette = {
-  background: "rgb(255, 253, 241)",
-  border: "rgb(255, 253, 241)",
-  cellOff: "rgb(255, 253, 241)",
+  border: "transparent",
   cellOn: "rgb(235, 132, 48)",
   cursor: "rgb(86, 47, 0)",
 };
@@ -137,6 +138,8 @@ const DEFAULT_PALETTE: MatrixPalette = {
 const props = withDefaults(defineProps<PixelMatrixProps>(), {
   ariaLabel: "BITNP 理念像素矩阵",
   autoSolve: false,
+  disturbanceMode: "single",
+  recoveryDelayMs: DEFAULT_RECOVERY_DELAY_MS,
   solveDurationMs: 2400,
 });
 
@@ -148,12 +151,13 @@ const statusMessage = ref<string>("");
 const hasFocus = ref<boolean>(false);
 const showFocusCursor = ref<boolean>(false);
 const isSolutionPlaying = ref<boolean>(false);
+const solutionPlaybackCount = ref<number>(0);
 const solveOperationCount = ref<number>(0);
 const solveCheatCount = ref<number>(0);
 const disturbanceCount = ref<number>(0);
 
 const flipAnimations = new Map<number, FlipAnimation>();
-const disturbanceRecords: DisturbanceRecord[] = [];
+const disturbanceRecords = new Set<DisturbanceRecoveryRecord>();
 
 let palette: MatrixPalette = resolvePalette();
 let canvasContext: CanvasRenderingContext2D | null = null;
@@ -166,7 +170,7 @@ let lastHoveredCellIndex: number | null = null;
 let activeTouchPointerId: number | null = null;
 let touchHasTriggeredDisturbance = false;
 let plannedSolutionOperations: readonly PixelMatrixScheduledOperation[] = [];
-let solutionPlayback: SolutionPlayback | null = null;
+const solutionPlaybacks = new Set<SolutionPlayback>();
 let pendingSolutionStart = false;
 let resizeObserver: ResizeObserver | null = null;
 let reducedMotionQuery: MediaQueryList | null = null;
@@ -182,12 +186,9 @@ function resolvePalette(): MatrixPalette {
     const value = rootStyle.getPropertyValue(property).trim();
     return value || fallback;
   };
-  const background = readProperty("--bg", DEFAULT_PALETTE.background);
 
   return {
-    background,
-    border: background,
-    cellOff: background,
+    border: "transparent",
     cellOn: readProperty("--matrix-cell-on", DEFAULT_PALETTE.cellOn),
     cursor: readProperty("--text-strong", DEFAULT_PALETTE.cursor),
   };
@@ -240,6 +241,18 @@ const getCellRect = (index: number, currentLayout: CanvasLayout): CellRect | nul
     width: x1 - x0,
     x: x0,
     y: y0,
+  };
+};
+
+const getInsetCellRect = (cellRect: CellRect, currentLayout: CanvasLayout): CellRect => {
+  // 按 0.5px 边框宽度从四边内缩填充区域，形成透明分隔。
+  const inset = Math.min(currentLayout.gridLineWidth, cellRect.width / 2, cellRect.height / 2);
+
+  return {
+    height: Math.max(0, cellRect.height - inset * 2),
+    width: Math.max(0, cellRect.width - inset * 2),
+    x: cellRect.x + inset,
+    y: cellRect.y + inset,
   };
 };
 
@@ -353,21 +366,21 @@ const drawFlipCell = (
     return;
   }
 
-  canvasContext.fillStyle = palette.background;
-  canvasContext.fillRect(cellRect.x, cellRect.y, cellRect.width, cellRect.height);
+  canvasContext.clearRect(cellRect.x, cellRect.y, cellRect.width, cellRect.height);
+  const fillRect = getInsetCellRect(cellRect, currentLayout);
 
   const easedProgress = easeInOutCubic(progress);
   const scaleX = Math.abs(Math.cos(Math.PI * easedProgress));
-  const tileWidth = cellRect.width * scaleX;
+  const tileWidth = fillRect.width * scaleX;
   const state = progress < 0.5 ? animation.fromState : animation.toState;
 
-  if (tileWidth > 0.01) {
-    canvasContext.fillStyle = state === "1" ? palette.cellOn : palette.cellOff;
+  if (tileWidth > 0.01 && fillRect.height > 0 && state === "1") {
+    canvasContext.fillStyle = palette.cellOn;
     canvasContext.fillRect(
-      cellRect.x + (cellRect.width - tileWidth) / 2,
-      cellRect.y,
+      fillRect.x + (fillRect.width - tileWidth) / 2,
+      fillRect.y,
       tileWidth,
-      cellRect.height,
+      fillRect.height,
     );
   }
 };
@@ -388,9 +401,6 @@ const rebuildStaticLayer = (): void => {
   staticContext.setTransform(1, 0, 0, 1, 0, 0);
   staticContext.clearRect(0, 0, backingWidth, backingHeight);
 
-  // 先用与背景一致的熄灭色铺满，再只覆盖点亮像素，减少逐格分支绘制。
-  staticContext.fillStyle = palette.cellOff;
-  staticContext.fillRect(0, 0, layout.width, layout.height);
   staticContext.fillStyle = palette.cellOn;
 
   const columns = pixelMatrix.columns;
@@ -417,7 +427,19 @@ const rebuildStaticLayer = (): void => {
         continue;
       }
 
-      staticContext.fillRect(x0, y0, x1 - x0, y1 - y0);
+      const fillRect = getInsetCellRect(
+        {
+          height: y1 - y0,
+          width: x1 - x0,
+          x: x0,
+          y: y0,
+        },
+        layout,
+      );
+
+      if (fillRect.width > 0 && fillRect.height > 0) {
+        staticContext.fillRect(fillRect.x, fillRect.y, fillRect.width, fillRect.height);
+      }
     }
   }
 };
@@ -437,8 +459,17 @@ const updateStaticLayer = (changes: readonly PixelChange[]): void => {
     }
 
     staticContext.clearRect(cellRect.x, cellRect.y, cellRect.width, cellRect.height);
-    staticContext.fillStyle = change.state === "1" ? palette.cellOn : palette.cellOff;
-    staticContext.fillRect(cellRect.x, cellRect.y, cellRect.width, cellRect.height);
+
+    if (change.state === "1") {
+      const fillRect = getInsetCellRect(cellRect, layout);
+
+      if (fillRect.width <= 0 || fillRect.height <= 0) {
+        continue;
+      }
+
+      staticContext.fillStyle = palette.cellOn;
+      staticContext.fillRect(fillRect.x, fillRect.y, fillRect.width, fillRect.height);
+    }
   }
 
   staticContext.restore();
@@ -468,80 +499,115 @@ const applySolutionOperations = (
   }
 };
 
-const finishSolutionPlayback = (): void => {
-  solutionPlayback = null;
-  pendingSolutionStart = false;
-  isSolutionPlaying.value = false;
+const finishSolutionPlayback = (playback: SolutionPlayback): void => {
+  solutionPlaybacks.delete(playback);
+  solutionPlaybackCount.value = solutionPlaybacks.size;
 
-  if (solveOperationCount.value > 0) {
-    statusMessage.value = `扩散完成，共应用 ${solveOperationCount.value} 次交互操作（含 ${solveCheatCount.value} 次单点修正）。`;
+  if (solutionPlaybacks.size === 0 && !pendingSolutionStart) {
+    isSolutionPlaying.value = false;
+
+    if (playback.operationCount > 0 && disturbanceRecords.size === 0) {
+      statusMessage.value = `扩散完成，共应用 ${playback.operationCount} 次交互操作（含 ${playback.cheatCount} 次单点修正）。`;
+    }
   }
 };
 
-const completeSolutionImmediately = (): void => {
-  const remainingOperations = solutionPlayback
-    ? solutionPlayback.operations.slice(solutionPlayback.nextIndex)
-    : pendingSolutionStart
-      ? plannedSolutionOperations
-      : [];
+const completePlaybackImmediately = (playback: SolutionPlayback): void => {
+  const remainingOperations = playback.operations.slice(playback.nextIndex);
 
   if (remainingOperations.length > 0) {
     applySolutionOperations(remainingOperations, performance.now(), false);
   }
 
-  flipAnimations.clear();
-  finishSolutionPlayback();
-  requestDraw();
+  finishSolutionPlayback(playback);
 };
 
-const startSolutionPlayback = (): void => {
-  pendingSolutionStart = false;
+const completeSolutionImmediately = (): void => {
+  for (const playback of Array.from(solutionPlaybacks)) {
+    completePlaybackImmediately(playback);
+  }
 
-  if (!props.autoSolve || plannedSolutionOperations.length === 0) {
-    isSolutionPlaying.value = false;
+  flipAnimations.clear();
+  requestDraw();
+
+  if (pendingSolutionStart) {
+    startInitialSolutionPlayback();
+  }
+};
+
+const beginSolutionPlayback = (
+  operations: readonly PixelMatrixScheduledOperation[],
+  options: {
+    cheatCount: number;
+    operationCount: number;
+    startDelayMs: number;
+  },
+): void => {
+  if (operations.length === 0) {
     return;
   }
 
-  if (prefersReducedMotion) {
-    completeSolutionImmediately();
-    return;
-  }
-
-  solutionPlayback = {
+  const playback: SolutionPlayback = {
+    cheatCount: options.cheatCount,
     nextIndex: 0,
-    operations: plannedSolutionOperations,
-    startedAt: performance.now() + SOLUTION_START_DELAY_MS,
+    operationCount: options.operationCount,
+    operations,
+    startedAt: performance.now() + options.startDelayMs,
   };
+
+  solutionPlaybacks.add(playback);
+  solutionPlaybackCount.value = solutionPlaybacks.size;
+  solveOperationCount.value = options.operationCount;
+  solveCheatCount.value = options.cheatCount;
   isSolutionPlaying.value = true;
   nextAnimationFrameTimestamp = 0;
+
+  if (prefersReducedMotion) {
+    completePlaybackImmediately(playback);
+    return;
+  }
+
   scheduleNextAnimationFrame();
 };
 
-const advanceSolutionPlayback = (timestamp: number): void => {
-  if (!solutionPlayback) {
+const startInitialSolutionPlayback = (): void => {
+  pendingSolutionStart = false;
+
+  if (!props.autoSolve || plannedSolutionOperations.length === 0) {
+    isSolutionPlaying.value = solutionPlaybacks.size > 0;
     return;
   }
 
-  const elapsed = timestamp - solutionPlayback.startedAt;
-  const batch: PixelMatrixOperation[] = [];
+  beginSolutionPlayback(plannedSolutionOperations, {
+    cheatCount: solveCheatCount.value,
+    operationCount: solveOperationCount.value,
+    startDelayMs: SOLUTION_START_DELAY_MS,
+  });
+};
 
-  while (solutionPlayback.nextIndex < solutionPlayback.operations.length) {
-    const operation = solutionPlayback.operations[solutionPlayback.nextIndex];
+const advanceSolutionPlaybacks = (timestamp: number): void => {
+  for (const playback of Array.from(solutionPlaybacks)) {
+    const elapsed = timestamp - playback.startedAt;
+    const batch: PixelMatrixOperation[] = [];
 
-    if (!operation || operation.timeMs > elapsed) {
-      break;
+    while (playback.nextIndex < playback.operations.length) {
+      const operation = playback.operations[playback.nextIndex];
+
+      if (!operation || operation.timeMs > elapsed) {
+        break;
+      }
+
+      batch.push(operation);
+      playback.nextIndex += 1;
     }
 
-    batch.push(operation);
-    solutionPlayback.nextIndex += 1;
-  }
+    if (batch.length > 0) {
+      applySolutionOperations(batch, timestamp, true);
+    }
 
-  if (batch.length > 0) {
-    applySolutionOperations(batch, timestamp, true);
-  }
-
-  if (solutionPlayback.nextIndex >= solutionPlayback.operations.length) {
-    finishSolutionPlayback();
+    if (playback.nextIndex >= playback.operations.length) {
+      finishSolutionPlayback(playback);
+    }
   }
 };
 
@@ -579,7 +645,7 @@ const renderFrame = (timestamp: number): void => {
   animationFrameId = null;
 
   if (
-    (flipAnimations.size > 0 || solutionPlayback !== null) &&
+    (flipAnimations.size > 0 || solutionPlaybacks.size > 0) &&
     nextAnimationFrameTimestamp !== 0 &&
     timestamp + FRAME_INTERVAL_TOLERANCE_MS < nextAnimationFrameTimestamp
   ) {
@@ -587,14 +653,14 @@ const renderFrame = (timestamp: number): void => {
     return;
   }
 
-  if (solutionPlayback) {
-    advanceSolutionPlayback(timestamp);
+  if (solutionPlaybacks.size > 0) {
+    advanceSolutionPlaybacks(timestamp);
   }
 
   const hasActiveAnimations = drawScene(timestamp);
 
   // 动画期间按时间轴限帧，确保高刷新率屏幕仍以约 60 FPS 渲染。
-  if (hasActiveAnimations || solutionPlayback !== null) {
+  if (hasActiveAnimations || solutionPlaybacks.size > 0) {
     if (
       nextAnimationFrameTimestamp === 0 ||
       timestamp - nextAnimationFrameTimestamp > FRAME_INTERVAL_MS * 2
@@ -653,7 +719,25 @@ const animatePixelChanges = (
   requestDraw();
 };
 
-const recoverDisturbance = (record: DisturbanceRecord): void => {
+const clearDisturbances = (): void => {
+  for (const record of disturbanceRecords) {
+    if (typeof window !== "undefined") {
+      window.clearTimeout(record.timeoutId);
+    }
+  }
+
+  disturbanceRecords.clear();
+  disturbanceCount.value = 0;
+};
+
+const getActiveDisturbances = (): readonly PixelMatrixDisturbanceSnapshot[] => {
+  return Array.from(disturbanceRecords, ({ column, row }) => ({
+    column,
+    row,
+  }));
+};
+
+const recoverDisturbance = (record: DisturbanceRecoveryRecord): void => {
   const result = pixelMatrix.applyOperations(record.operations);
 
   if (result.changes.length === 0) {
@@ -665,7 +749,6 @@ const recoverDisturbance = (record: DisturbanceRecord): void => {
 };
 
 const scheduleDisturbanceRecovery = (
-  index: number,
   row: number,
   column: number,
   operations: readonly PixelMatrixOperation[],
@@ -674,48 +757,24 @@ const scheduleDisturbanceRecovery = (
     return;
   }
 
-  // 每次扰动独立记录零基坐标，并在固定时间后再次施加同一十字操作完成恢复。
-  const record: DisturbanceRecord = {
+  const delay = Number.isFinite(props.recoveryDelayMs)
+    ? Math.max(0, props.recoveryDelayMs)
+    : DEFAULT_RECOVERY_DELAY_MS;
+  const record: DisturbanceRecoveryRecord = {
     column,
-    expiresAt: performance.now() + DISTURBANCE_RECOVERY_DELAY_MS,
-    index,
     operations,
     row,
     timeoutId: 0,
   };
 
   record.timeoutId = window.setTimeout(() => {
-    const recordIndex = disturbanceRecords.indexOf(record);
-
-    if (recordIndex >= 0) {
-      disturbanceRecords.splice(recordIndex, 1);
-    }
-
-    disturbanceCount.value = disturbanceRecords.length;
+    disturbanceRecords.delete(record);
+    disturbanceCount.value = disturbanceRecords.size;
     recoverDisturbance(record);
-  }, DISTURBANCE_RECOVERY_DELAY_MS);
+  }, delay);
 
-  disturbanceRecords.push(record);
-  disturbanceCount.value = disturbanceRecords.length;
-};
-
-const clearDisturbances = (): void => {
-  for (const record of disturbanceRecords) {
-    if (typeof window !== "undefined") {
-      window.clearTimeout(record.timeoutId);
-    }
-  }
-
-  disturbanceRecords.length = 0;
-  disturbanceCount.value = 0;
-};
-
-const getActiveDisturbances = (): readonly PixelMatrixDisturbanceSnapshot[] => {
-  return disturbanceRecords.map(({ column, expiresAt, row }) => ({
-    column,
-    expiresAt,
-    row,
-  }));
+  disturbanceRecords.add(record);
+  disturbanceCount.value = disturbanceRecords.size;
 };
 
 const resizeCanvas = (): void => {
@@ -782,15 +841,11 @@ const resizeCanvas = (): void => {
   requestDraw();
 
   if (pendingSolutionStart) {
-    startSolutionPlayback();
+    startInitialSolutionPlayback();
   }
 };
 
 const toggleAtIndex = (index: number): void => {
-  if (isSolutionPlaying.value) {
-    return;
-  }
-
   const columns = pixelMatrix.columns;
   const rows = pixelMatrix.rowsCount;
 
@@ -806,17 +861,19 @@ const toggleAtIndex = (index: number): void => {
 
   const row = Math.floor(index / columns);
   const column = index % columns;
-  const operations = createRandomCrossBrushOperations(
+  const operations = createRandomDisturbanceOperations(
     index,
     rows,
     columns,
     DISTURBANCE_BRUSH_RADIUS,
+    props.disturbanceMode,
   );
   const result = pixelMatrix.applyOperations(operations);
+  const disturbanceLabel = props.disturbanceMode === "single" ? "单点" : "十字";
 
   updateStaticLayer(result.changes);
-  statusMessage.value = `已扰动第 ${row + 1} 行、第 ${column + 1} 列周围的 ${DISTURBANCE_BRUSH_SIZE}×${DISTURBANCE_BRUSH_SIZE} 区域，本次执行 ${operations.length} 个扰动中心。`;
-  scheduleDisturbanceRecovery(index, row, column, operations);
+  statusMessage.value = `已扰动第 ${row + 1} 行、第 ${column + 1} 列周围的 ${DISTURBANCE_BRUSH_SIZE}×${DISTURBANCE_BRUSH_SIZE} 区域，本次执行 ${operations.length} 个${disturbanceLabel}扰动中心。`;
+  scheduleDisturbanceRecovery(row, column, operations);
   animatePixelChanges(result.changes);
 };
 
@@ -843,10 +900,6 @@ const resolvePointerCellIndex = (event: MouseEvent, gridElement: HTMLElement): n
 };
 
 const handleGridPointerMove = (event: PointerEvent): void => {
-  if (isSolutionPlaying.value) {
-    return;
-  }
-
   if (
     event.pointerType === "touch" &&
     activeTouchPointerId !== null &&
@@ -913,7 +966,7 @@ const handleGridPointerDown = (event: PointerEvent): void => {
 };
 
 const handleGridPointerUp = (event: PointerEvent): void => {
-  if (isSolutionPlaying.value || event.pointerType !== "touch") {
+  if (event.pointerType !== "touch") {
     return;
   }
 
@@ -995,10 +1048,6 @@ const moveCursorToColumnEdge = (edge: "end" | "start"): void => {
 };
 
 const handleGridKeydown = (event: KeyboardEvent): void => {
-  if (isSolutionPlaying.value) {
-    return;
-  }
-
   let handled = true;
 
   switch (event.key) {
@@ -1048,11 +1097,12 @@ const handleGridBlur = (): void => {
 };
 
 const handleReset = (): void => {
-  if (isSolutionPlaying.value) {
-    return;
-  }
-
   clearDisturbances();
+  solutionPlaybacks.clear();
+  solutionPlaybackCount.value = 0;
+  pendingSolutionStart = false;
+  isSolutionPlaying.value = false;
+  nextAnimationFrameTimestamp = 0;
   flipAnimations.clear();
   pixelMatrix.reset();
   activeIndex.value = findInitialCursorIndex(props.initialPattern, props.columns);
@@ -1067,7 +1117,7 @@ const handleReducedMotionChange = (event: MediaQueryListEvent): void => {
   if (prefersReducedMotion) {
     flipAnimations.clear();
 
-    if (isSolutionPlaying.value && (solutionPlayback || pendingSolutionStart)) {
+    if (solutionPlaybacks.size > 0 || pendingSolutionStart) {
       completeSolutionImmediately();
       return;
     }
@@ -1078,7 +1128,8 @@ const handleReducedMotionChange = (event: MediaQueryListEvent): void => {
 
 const prepareSolutionState = (): void => {
   clearDisturbances();
-  solutionPlayback = null;
+  solutionPlaybacks.clear();
+  solutionPlaybackCount.value = 0;
   pendingSolutionStart = false;
   flipAnimations.clear();
   nextAnimationFrameTimestamp = 0;
@@ -1096,7 +1147,7 @@ const prepareSolutionState = (): void => {
   statusMessage.value = "";
 
   if (props.autoSolve) {
-    const solveResult = solvePixelMatrix(
+    const solveResult = solvePixelMatrixWithLeftEdgePerturbations(
       pixelMatrix.currentRows,
       pixelMatrix.initialRows,
       pixelMatrix.columns,
@@ -1121,7 +1172,7 @@ const prepareSolutionState = (): void => {
   requestDraw();
 
   if (pendingSolutionStart && layout) {
-    startSolutionPlayback();
+    startInitialSolutionPlayback();
   }
 };
 
@@ -1170,7 +1221,8 @@ onBeforeUnmount(() => {
   resizeObserver = null;
   reducedMotionQuery?.removeEventListener("change", handleReducedMotionChange);
   reducedMotionQuery = null;
-  solutionPlayback = null;
+  solutionPlaybacks.clear();
+  solutionPlaybackCount.value = 0;
   pendingSolutionStart = false;
   plannedSolutionOperations = [];
   isSolutionPlaying.value = false;

@@ -4,7 +4,9 @@
       <PixelMatrix
         auto-solve
         :columns="SLOGAN_MATRIX_COLUMNS"
+        :disturbance-mode="DISTURBANCE_MODE"
         :initial-pattern="SLOGAN_INITIAL_PATTERN"
+        :recovery-delay-ms="DISTURBANCE_RECOVERY_DELAY_MS"
         aria-label="网络无限，开拓不懈"
       />
     </div>
@@ -14,6 +16,10 @@
 <script setup lang="ts">
 import PixelMatrix from "@/components/PixelMatrix.vue";
 import { SLOGAN_INITIAL_PATTERN, SLOGAN_MATRIX_COLUMNS } from "@/pages/index/sloganPattern";
+import type { PixelMatrixDisturbanceMode } from "@/store/pixelMatrix";
+
+const DISTURBANCE_MODE: PixelMatrixDisturbanceMode = "cross";
+const DISTURBANCE_RECOVERY_DELAY_MS: number = 500;
 </script>
 
 <style scoped>

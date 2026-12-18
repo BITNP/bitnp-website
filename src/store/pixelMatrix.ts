@@ -4,6 +4,7 @@ import { defineStore } from "pinia";
 export type PixelState = "0" | "1";
 
 export type PixelMatrixOperationType = "cross" | "single";
+export type PixelMatrixDisturbanceMode = PixelMatrixOperationType;
 
 export interface PixelChange {
   index: number;
@@ -21,10 +22,19 @@ export interface PixelMatrixScheduledOperation extends PixelMatrixOperation {
   timeMs: number;
 }
 
+export interface PixelMatrixScheduleCenter {
+  column: number;
+  row: number;
+}
+
 export interface PixelMatrixSolveResult {
   cheatCount: number;
   interactionCount: number;
   operations: readonly PixelMatrixOperation[];
+}
+
+export interface PixelMatrixEdgeSolveResult extends PixelMatrixSolveResult {
+  edgeDisturbanceOperations: readonly PixelMatrixOperation[];
 }
 
 export interface PixelApplyResult {
@@ -150,17 +160,124 @@ export const solvePixelMatrix = (
   };
 };
 
+export const applyOperationsToPattern = (
+  pattern: readonly string[],
+  nextColumns: number,
+  operations: readonly PixelMatrixOperation[],
+): readonly string[] => {
+  const columns = Math.max(1, Math.floor(nextColumns));
+  const rows = normalizePattern(pattern, columns);
+  const rowsCount = rows.length;
+  const state = new Uint8Array(rowsCount * columns);
+
+  for (let row = 0; row < rowsCount; row += 1) {
+    for (let column = 0; column < columns; column += 1) {
+      state[row * columns + column] = rows[row]?.charAt(column) === "1" ? 1 : 0;
+    }
+  }
+
+  const toggle = (row: number, column: number): void => {
+    if (row < 0 || row >= rowsCount || column < 0 || column >= columns) {
+      return;
+    }
+
+    const index = row * columns + column;
+    state[index] = state[index] === 1 ? 0 : 1;
+  };
+
+  for (const operation of operations) {
+    if (operation.type === "single") {
+      toggle(operation.row, operation.column);
+      continue;
+    }
+
+    for (const [rowOffset, columnOffset] of NEIGHBOR_OFFSETS) {
+      toggle(operation.row + rowOffset, operation.column + columnOffset);
+    }
+  }
+
+  let start = 0;
+
+  return rows.map(() => {
+    const rowCharacters: string[] = [];
+
+    for (let column = 0; column < columns; column += 1) {
+      rowCharacters.push(state[start + column] === 1 ? "1" : "0");
+    }
+
+    start += columns;
+    return rowCharacters.join("");
+  });
+};
+
+export const solvePixelMatrixWithLeftEdgePerturbations = (
+  sourcePattern: readonly string[],
+  targetPattern: readonly string[],
+  nextColumns: number,
+  edgeDisturbanceCount: number = 3,
+  random: () => number = Math.random,
+): PixelMatrixEdgeSolveResult => {
+  const columns = Math.max(1, Math.floor(nextColumns));
+  const rowsCount = Math.max(
+    normalizePattern(sourcePattern, columns).length,
+    normalizePattern(targetPattern, columns).length,
+    1,
+  );
+  const candidateRows = Array.from({ length: rowsCount }, (_, row) => row);
+  const safeEdgeCount = Math.min(
+    candidateRows.length,
+    Math.max(0, Math.floor(edgeDisturbanceCount)),
+  );
+  const normalizedRandom = (): number => {
+    return Math.min(0.999999, Math.max(0, random()));
+  };
+
+  // 随机挑选最左列的不同行施加十字扰动，使开屏扩散波能够传播到最左侧。
+  for (let index = 0; index < safeEdgeCount; index += 1) {
+    const swapIndex = index + Math.floor(normalizedRandom() * (candidateRows.length - index));
+    const currentRow = candidateRows[index];
+    const swapRow = candidateRows[swapIndex];
+
+    if (currentRow !== undefined && swapRow !== undefined) {
+      candidateRows[index] = swapRow;
+      candidateRows[swapIndex] = currentRow;
+    }
+  }
+
+  const edgeDisturbanceOperations: readonly PixelMatrixOperation[] = candidateRows
+    .slice(0, safeEdgeCount)
+    .map((row) => ({
+      column: 0,
+      row,
+      type: "cross",
+    }));
+  const perturbedSourcePattern = applyOperationsToPattern(
+    sourcePattern,
+    columns,
+    edgeDisturbanceOperations,
+  );
+  const solveResult = solvePixelMatrix(perturbedSourcePattern, targetPattern, columns);
+
+  return {
+    cheatCount: solveResult.cheatCount,
+    edgeDisturbanceOperations,
+    interactionCount: solveResult.interactionCount + edgeDisturbanceOperations.length,
+    operations: [...edgeDisturbanceOperations, ...solveResult.operations],
+  };
+};
+
 export const scheduleOperationsFromCenter = (
   operations: readonly PixelMatrixOperation[],
   rowsCount: number,
   columns: number,
   durationMs: number,
+  center?: PixelMatrixScheduleCenter,
 ): readonly PixelMatrixScheduledOperation[] => {
   const safeRows = Math.max(1, Math.floor(rowsCount));
   const safeColumns = Math.max(1, Math.floor(columns));
   const safeDuration = Number.isFinite(durationMs) ? Math.max(0, durationMs) : 0;
-  const centerRow = (safeRows - 1) / 2;
-  const centerColumn = (safeColumns - 1) / 2;
+  const centerRow = center ? center.row : (safeRows - 1) / 2;
+  const centerColumn = center ? center.column : (safeColumns - 1) / 2;
   const entries = operations.map((operation, index) => ({
     distance: Math.hypot(operation.row - centerRow, operation.column - centerColumn),
     index,
@@ -186,16 +303,18 @@ export const scheduleOperationsFromCenter = (
   }));
 };
 
-export const createRandomCrossBrushOperations = (
+export const createRandomDisturbanceOperations = (
   centerIndex: number,
   rowsCount: number,
   columns: number,
   radius: number,
+  mode: PixelMatrixDisturbanceMode,
   random: () => number = Math.random,
 ): readonly PixelMatrixOperation[] => {
   const safeRows = Math.max(1, Math.floor(rowsCount));
   const safeColumns = Math.max(1, Math.floor(columns));
   const safeRadius = Math.max(0, Math.floor(radius));
+  const operationType: PixelMatrixOperationType = mode === "single" ? "single" : "cross";
 
   if (!Number.isInteger(centerIndex) || centerIndex < 0 || centerIndex >= safeRows * safeColumns) {
     return [];
@@ -214,7 +333,7 @@ export const createRandomCrossBrushOperations = (
         candidates.push({
           column,
           row,
-          type: "cross",
+          type: operationType,
         });
       }
     }
@@ -242,7 +361,7 @@ export const createRandomCrossBrushOperations = (
     {
       column: centerColumn,
       row: centerRow,
-      type: "cross",
+      type: operationType,
     },
     ...candidates.slice(0, additionalCount),
   ];

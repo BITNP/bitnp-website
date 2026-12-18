@@ -10,22 +10,17 @@ import {
   SLOGAN_MATRIX_ROWS,
 } from "@/pages/index/sloganPattern";
 import {
-  createRandomCrossBrushOperations,
+  applyOperationsToPattern,
+  createRandomDisturbanceOperations,
   scheduleOperationsFromCenter,
   solvePixelMatrix,
+  solvePixelMatrixWithLeftEdgePerturbations,
   usePixelMatrixStore,
 } from "@/store/pixelMatrix";
 import type { PixelMatrixOperation } from "@/store/pixelMatrix";
 
 const zeroPattern: readonly string[] = ["000", "000", "000"];
 const singlePixelPattern: readonly string[] = ["010", "111", "010"];
-const CROSS_OFFSETS: readonly (readonly [number, number])[] = [
-  [0, 0],
-  [-1, 0],
-  [1, 0],
-  [0, -1],
-  [0, 1],
-];
 
 const createRect = (width: number, height: number): DOMRect => ({
   bottom: height,
@@ -67,42 +62,12 @@ const dispatchPointerEvent = async (
   await nextTick();
 };
 
-const applyOperationsToPattern = (
-  pattern: readonly string[],
-  columns: number,
-  operations: readonly PixelMatrixOperation[],
-): readonly string[] => {
-  const rows = pattern.map((row) => row.padEnd(columns, "0").slice(0, columns).split(""));
-
-  const toggle = (row: number, column: number): void => {
-    const rowValue = rows[row];
-
-    if (!rowValue || column < 0 || column >= columns) {
-      return;
-    }
-
-    rowValue[column] = rowValue[column] === "1" ? "0" : "1";
-  };
-
-  for (const operation of operations) {
-    if (operation.type === "single") {
-      toggle(operation.row, operation.column);
-      continue;
-    }
-
-    for (const [rowOffset, columnOffset] of CROSS_OFFSETS) {
-      toggle(operation.row + rowOffset, operation.column + columnOffset);
-    }
-  }
-
-  return rows.map((row) => row.join(""));
-};
-
 enableAutoUnmount(afterEach);
 
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("pixel matrix store", () => {
@@ -155,15 +120,31 @@ describe("pixel matrix store", () => {
 describe("pixel matrix solver", () => {
   it("keeps the center and randomly selects 10-15 surrounding positions", () => {
     const centerIndex = 4 * 9 + 4;
-    const minimumOperations = createRandomCrossBrushOperations(centerIndex, 9, 9, 2, () => 0);
-    const maximumOperations = createRandomCrossBrushOperations(
+    const minimumOperations = createRandomDisturbanceOperations(
       centerIndex,
       9,
       9,
       2,
+      "cross",
+      () => 0,
+    );
+    const maximumOperations = createRandomDisturbanceOperations(
+      centerIndex,
+      9,
+      9,
+      2,
+      "cross",
       () => 0.999999,
     );
-    const cornerOperations = createRandomCrossBrushOperations(0, 9, 9, 2, () => 0);
+    const cornerOperations = createRandomDisturbanceOperations(0, 9, 9, 2, "cross", () => 0);
+    const singleOperations = createRandomDisturbanceOperations(
+      centerIndex,
+      9,
+      9,
+      2,
+      "single",
+      () => 0,
+    );
 
     expect(minimumOperations).toHaveLength(11);
     expect(maximumOperations).toHaveLength(16);
@@ -176,6 +157,62 @@ describe("pixel matrix solver", () => {
       new Set(maximumOperations.map((operation) => operation.row * 9 + operation.column)).size,
     ).toBe(16);
     expect(cornerOperations).toHaveLength(9);
+    expect(singleOperations).toHaveLength(11);
+    expect(singleOperations.every((operation) => operation.type === "single")).toBe(true);
+    expect(singleOperations[0]).toEqual({ column: 4, row: 4, type: "single" });
+  });
+
+  it("schedules diffusion operations around a custom center", () => {
+    const operations: readonly PixelMatrixOperation[] = [
+      { column: 0, row: 0, type: "cross" },
+      { column: 8, row: 8, type: "cross" },
+      { column: 7, row: 8, type: "cross" },
+    ];
+    const scheduledOperations = scheduleOperationsFromCenter(operations, 9, 9, 1000, {
+      column: 8,
+      row: 8,
+    });
+
+    expect(scheduledOperations[0]).toMatchObject({ column: 8, row: 8, timeMs: 0 });
+    expect(scheduledOperations[1]).toMatchObject({ column: 7, row: 8 });
+    expect(scheduledOperations[1]?.timeMs).toBeGreaterThan(0);
+    expect(scheduledOperations[2]).toMatchObject({ column: 0, row: 0, timeMs: 1000 });
+  });
+
+  it("adds recorded random left-edge disturbances to the opening solution", () => {
+    const sourcePattern: readonly string[] = Array.from({ length: 9 }, () => "000000000");
+    const targetPattern: readonly string[] = [
+      "000000000",
+      "000000000",
+      "000000000",
+      "000000000",
+      "000001000",
+      "000000000",
+      "000000000",
+      "000000000",
+      "000000000",
+    ];
+    const solveResult = solvePixelMatrixWithLeftEdgePerturbations(
+      sourcePattern,
+      targetPattern,
+      9,
+      3,
+      () => 0,
+    );
+
+    expect(solveResult.edgeDisturbanceOperations).toHaveLength(3);
+    expect(
+      solveResult.edgeDisturbanceOperations.every(
+        (operation) => operation.column === 0 && operation.type === "cross",
+      ),
+    ).toBe(true);
+    expect(
+      new Set(solveResult.edgeDisturbanceOperations.map((operation) => operation.row)).size,
+    ).toBe(3);
+    expect(solveResult.operations.slice(0, 3)).toEqual(solveResult.edgeDisturbanceOperations);
+    expect(applyOperationsToPattern(sourcePattern, 9, solveResult.operations)).toEqual(
+      targetPattern,
+    );
   });
 
   it("removes the six marked spikes from the lower slogan", () => {
@@ -261,6 +298,7 @@ describe("PixelMatrix", () => {
       props: {
         ariaLabel: "测试矩阵",
         columns: 3,
+        disturbanceMode: "cross",
         initialPattern: singlePixelPattern,
       },
       global: {
@@ -296,14 +334,38 @@ describe("PixelMatrix", () => {
     expect(store.currentRows).toEqual(["111", "101", "111"]);
   });
 
-  it("records disturbances and restores each position after two seconds", async () => {
+  it("defaults to single-cell disturbance mode", async () => {
+    const pinia = createPinia();
+    const wrapper = mount(PixelMatrix, {
+      props: {
+        columns: 3,
+        initialPattern: zeroPattern,
+      },
+      global: {
+        plugins: [pinia],
+      },
+    });
+    const store = usePixelMatrixStore(pinia);
+    const grid = wrapper.get(".pixel-matrix__grid");
+
+    vi.spyOn(grid.element, "getBoundingClientRect").mockReturnValue(createRect(300, 300));
+
+    await dispatchPointerEvent(grid.element, "pointermove", 50, 50);
+
+    expect(store.currentRows).toEqual(["111", "111", "111"]);
+    expect(grid.attributes("data-disturbance-count")).toBe("1");
+  });
+
+  it("recovers each disturbance 500ms after it occurs", async () => {
     vi.useFakeTimers();
 
     const pinia = createPinia();
     const wrapper = mount(PixelMatrix, {
       props: {
         columns: 3,
+        disturbanceMode: "cross",
         initialPattern: singlePixelPattern,
+        recoveryDelayMs: 500,
       },
       global: {
         plugins: [pinia],
@@ -325,9 +387,54 @@ describe("PixelMatrix", () => {
       expect.objectContaining({ column: 0, row: 0 }),
     ]);
 
-    vi.advanceTimersByTime(1999);
+    vi.advanceTimersByTime(499);
     await nextTick();
     expect(store.currentRows).toEqual(["111", "101", "111"]);
+    expect(grid.attributes("data-disturbance-count")).toBe("1");
+
+    vi.advanceTimersByTime(1);
+    await nextTick();
+    expect(store.currentRows).toEqual(singlePixelPattern);
+    expect(grid.attributes("data-disturbance-count")).toBe("0");
+    expect(grid.attributes("data-solution-playing")).toBe("false");
+  });
+
+  it("recovers multiple disturbances independently without resetting earlier timers", async () => {
+    vi.useFakeTimers();
+
+    const pinia = createPinia();
+    const wrapper = mount(PixelMatrix, {
+      props: {
+        columns: 3,
+        disturbanceMode: "cross",
+        initialPattern: singlePixelPattern,
+        recoveryDelayMs: 500,
+      },
+      global: {
+        plugins: [pinia],
+      },
+    });
+    const store = usePixelMatrixStore(pinia);
+    const grid = wrapper.get(".pixel-matrix__grid");
+
+    vi.spyOn(grid.element, "getBoundingClientRect").mockReturnValue(createRect(300, 300));
+
+    await dispatchPointerEvent(grid.element, "pointermove", 50, 50);
+    vi.advanceTimersByTime(300);
+
+    await dispatchPointerEvent(grid.element, "pointermove", 150, 150);
+    expect(store.currentRows).toEqual(singlePixelPattern);
+    expect(grid.attributes("data-disturbance-count")).toBe("2");
+
+    vi.advanceTimersByTime(200);
+    await nextTick();
+    expect(store.currentRows).toEqual(["111", "101", "111"]);
+    expect(grid.attributes("data-disturbance-count")).toBe("1");
+
+    vi.advanceTimersByTime(299);
+    await nextTick();
+    expect(store.currentRows).toEqual(["111", "101", "111"]);
+    expect(grid.attributes("data-disturbance-count")).toBe("1");
 
     vi.advanceTimersByTime(1);
     await nextTick();
@@ -342,6 +449,7 @@ describe("PixelMatrix", () => {
     const wrapper = mount(PixelMatrix, {
       props: {
         columns: 3,
+        disturbanceMode: "cross",
         initialPattern: zeroPattern,
       },
       global: {
@@ -382,6 +490,7 @@ describe("PixelMatrix", () => {
     const wrapper = mount(PixelMatrix, {
       props: {
         columns: 3,
+        disturbanceMode: "cross",
         initialPattern: zeroPattern,
       },
       global: {

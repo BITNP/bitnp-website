@@ -1,5 +1,9 @@
 <template>
   <div class="index-page">
+    <div class="matrix-global" aria-hidden="true">
+      <AsciiMatrixBackground :matrix-speed="0.9" :mutation-probability="0.1" :spread-speed="0.95" />
+    </div>
+
     <Transition name="floating-nav">
       <FloatingNavBar
         v-show="isNavVisible"
@@ -27,6 +31,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import AsciiMatrixBackground from "@/components/AsciiMatrixBackground.vue";
 import FloatingNavBar from "@/components/FloatingNavBar.vue";
 import indexPageNavContent from "@/pages/index/nav.json";
 import IndexFooterView from "@/views/IndexFooterView.vue";
@@ -105,6 +110,18 @@ onBeforeUnmount(() => {
   background: var(--bg);
 }
 
+.matrix-global {
+  position: fixed;
+  inset: 0;
+
+  z-index: 0;
+  opacity: 0.8;
+
+  pointer-events: none;
+  transition: transform 220ms ease-out;
+  will-change: transform;
+}
+
 .index-content {
   position: relative;
   z-index: 1;
@@ -125,6 +142,7 @@ onBeforeUnmount(() => {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .matrix-global,
   .hero-wrapper {
     transition: none;
   }
