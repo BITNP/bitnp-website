@@ -321,16 +321,13 @@ defineExpose<IndexIntroViewExposed>({
 
   font-size: 2rem;
   font-weight: 400;
-  letter-spacing: -0.05em;
   line-height: 1;
   text-align: left;
-  text-orientation: sideways;
   text-transform: uppercase;
   writing-mode: vertical-rl;
 
   font-family:
-    "Mozilla Headline", "Chill Inorganic", "Inter", "Helvetica Neue", "Segoe UI", sans-serif;
-  font-stretch: 120%;
+    "Mozilla Headline", "Chill Organic", "Inter", "Helvetica Neue", "Segoe UI", sans-serif;
 
   color: rgba(var(--white-rgb), 0.5);
   background: transparent;
@@ -457,7 +454,6 @@ defineExpose<IndexIntroViewExposed>({
     text-align: left;
 
     scroll-snap-align: center;
-    text-orientation: sideways;
     writing-mode: vertical-rl;
   }
 

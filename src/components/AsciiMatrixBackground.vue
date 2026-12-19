@@ -6,6 +6,7 @@
 
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from "vue";
+import "@/styles/arkPixel.css";
 
 interface MatrixConfig {
   darkDownSeconds: number;
@@ -400,7 +401,7 @@ const rebuildModel = (): void => {
   }
 
   baseCtx.clearRect(0, 0, baseCanvas.width, baseCanvas.height);
-  baseCtx.font = `${fontSizePx}px "JetBrains Mono", "Fira Mono", "SFMono-Regular", monospace`;
+  baseCtx.font = `${fontSizePx}px "Ark Pixel", "JetBrains Mono", "Fira Mono", monospace`;
   baseCtx.textBaseline = "top";
 
   const runtimeModel: MatrixModel = {
@@ -474,7 +475,7 @@ const drawFrame = (): void => {
     return;
   }
 
-  ctx.font = `${fontSizePx}px "JetBrains Mono", "Fira Mono", "SFMono-Regular", monospace`;
+  ctx.font = `${fontSizePx}px "Ark Pixel", "JetBrains Mono", "Fira Mono", monospace`;
   ctx.textBaseline = "top";
 
   for (let index = 0; index < activeCells.length; index += 1) {
@@ -829,7 +830,7 @@ onBeforeUnmount(() => {
   position: absolute;
   inset: 0;
   background: var(--bg);
-  opacity: 0.6;
+  opacity: 0.3;
   top: 0;
   bottom: 0;
   left: 0;
