@@ -830,7 +830,7 @@ onBeforeUnmount(() => {
   position: absolute;
   inset: 0;
   background: var(--bg);
-  opacity: 0.6;
+  opacity: 0.3;
   top: 0;
   bottom: 0;
   left: 0;

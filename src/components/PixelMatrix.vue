@@ -6,13 +6,10 @@
       :style="gridStyle"
       role="application"
       tabindex="0"
-      aria-roledescription="交互式像素矩阵"
-      :aria-label="gridAriaLabel"
       :data-columns="pixelMatrix.columns"
       :data-disturbance-count="disturbanceCount"
       :data-rows="pixelMatrix.rowsCount"
       :data-lit-count="pixelMatrix.litCount"
-      :data-solve-cheats="solveCheatCount"
       :data-solve-operations="solveOperationCount"
       :data-solution-count="solutionPlaybackCount"
       :data-solution-playing="isSolutionPlaying"
@@ -27,24 +24,15 @@
     >
       <canvas ref="canvasEl" class="pixel-matrix__canvas" aria-hidden="true" />
     </div>
-
-    <p class="pixel-matrix__status" role="status" aria-live="polite">
-      {{ statusMessage }}
-    </p>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { CSSProperties } from "vue";
-import {
-  scheduleOperationsFromCenter,
-  solvePixelMatrixWithLeftEdgePerturbations,
-  usePixelMatrixStore,
-} from "@/store/pixelMatrix";
+import { applyScheduleEasing, usePixelMatrixStore } from "@/store/pixelMatrix";
 import type {
   PixelChange,
-  PixelMatrixDisturbanceMode,
   PixelMatrixOperation,
   PixelMatrixScheduledOperation,
 } from "@/store/pixelMatrix";
@@ -53,11 +41,11 @@ interface PixelMatrixProps {
   ariaLabel?: string;
   autoSolve?: boolean;
   columns: number;
-  disturbanceMode?: PixelMatrixDisturbanceMode;
   fullScreen?: boolean;
   initialPattern: readonly string[];
   recoveryDelayMs?: number;
   solveDurationMs?: number;
+  solveEasingExponent?: number;
 }
 
 interface FullScreenGridMetrics {
@@ -93,14 +81,12 @@ interface MatrixGridStyle extends CSSProperties {
 interface CanvasLayout {
   columnEdges: readonly number[];
   cursorLineWidth: number;
-  gridLineWidth: number;
   height: number;
   rowEdges: readonly number[];
   width: number;
 }
 
 interface MatrixPalette {
-  border: string;
   cellOn: string;
   cursor: string;
 }
@@ -113,7 +99,6 @@ interface CellRect {
 }
 
 interface SolutionPlayback {
-  cheatCount: number;
   nextIndex: number;
   operationCount: number;
   operations: readonly PixelMatrixScheduledOperation[];
@@ -123,7 +108,6 @@ interface SolutionPlayback {
 const DEFAULT_RECOVERY_DELAY_MS = 200;
 // 鼠标圆形擦除范围半径（单位：像素格）。
 const CLEAR_AREA_RADIUS = 3;
-const CLEAR_AREA_SIZE = CLEAR_AREA_RADIUS * 2 + 1;
 // 自愈扩散步进间隔（ms），数值越小恢复越快。
 const REGROW_INTERVAL_MS = 80;
 // 自愈扩散概率：正交邻接、斜向邻接、孤岛随机萌发。
@@ -153,41 +137,38 @@ const RIPPLE_FADE_BASE_CHANCE = 0.78;
 const RIPPLE_FADE_GROWTH = 0.2;
 const FULL_SCREEN_MAX_CONTENT_WIDTH_CSS = 1120;
 const FULL_SCREEN_HORIZONTAL_PADDING_DESKTOP_CSS = 32;
-const FULL_SCREEN_HORIZONTAL_PADDING_MOBILE_CSS = 16;
+const FULL_SCREEN_HORIZONTAL_PADDING_MOBILE_CSS = 0;
 const FULL_SCREEN_MOBILE_BREAKPOINT_CSS = 640;
 const SOLUTION_START_DELAY_MS = 320;
-const GRID_BORDER_WIDTH_CSS = 0;
-const MAX_DEVICE_PIXEL_RATIO = 2;
-const TARGET_FPS = 60;
-const FRAME_INTERVAL_MS = 1000 / TARGET_FPS;
-const FRAME_INTERVAL_TOLERANCE_MS = 2;
+// 开屏扩散波前边缘厚度（单位：像素格）：起始较粗，随扩散进度收窄并变稀疏。
+const SOLUTION_WAVE_MAX_THICKNESS_CELLS = 12;
+const SOLUTION_WAVE_MIN_THICKNESS_CELLS = 2;
+const SOLUTION_WAVE_MAX_DENSITY = 0.75;
+const SOLUTION_WAVE_MIN_DENSITY = 0.1;
+const MAX_DEVICE_PIXEL_RATIO = 4;
 
 const DEFAULT_PALETTE: MatrixPalette = {
-  border: "transparent",
   cellOn: "rgb(235, 132, 48)",
   cursor: "rgb(86, 47, 0)",
 };
 
 const props = withDefaults(defineProps<PixelMatrixProps>(), {
-  ariaLabel: "BITNP 理念像素矩阵",
   autoSolve: false,
-  disturbanceMode: "single",
   fullScreen: false,
   recoveryDelayMs: DEFAULT_RECOVERY_DELAY_MS,
   solveDurationMs: 2400,
+  solveEasingExponent: 2.2,
 });
 
 const pixelMatrix = usePixelMatrixStore();
 const gridEl = ref<HTMLElement | null>(null);
 const canvasEl = ref<HTMLCanvasElement | null>(null);
 const activeIndex = ref<number>(0);
-const statusMessage = ref<string>("");
 const hasFocus = ref<boolean>(false);
 const showFocusCursor = ref<boolean>(false);
 const isSolutionPlaying = ref<boolean>(false);
 const solutionPlaybackCount = ref<number>(0);
 const solveOperationCount = ref<number>(0);
-const solveCheatCount = ref<number>(0);
 const disturbanceCount = ref<number>(0);
 
 const disturbanceRecords = new Set<DisturbanceRecoveryRecord>();
@@ -200,7 +181,6 @@ let staticCanvas: HTMLCanvasElement | null = null;
 let staticContext: CanvasRenderingContext2D | null = null;
 let layout: CanvasLayout | null = null;
 let animationFrameId: number | null = null;
-let nextAnimationFrameTimestamp = 0;
 let lastHoveredCellIndex: number | null = null;
 let activeTouchPointerId: number | null = null;
 let touchHasTriggeredDisturbance = false;
@@ -225,7 +205,6 @@ function resolvePalette(): MatrixPalette {
   };
 
   return {
-    border: "transparent",
     cellOn: readProperty("--matrix-cell-on", DEFAULT_PALETTE.cellOn),
     cursor: readProperty("--text-strong", DEFAULT_PALETTE.cursor),
   };
@@ -271,18 +250,6 @@ const getCellRect = (index: number, currentLayout: CanvasLayout): CellRect | nul
   };
 };
 
-const getInsetCellRect = (cellRect: CellRect, currentLayout: CanvasLayout): CellRect => {
-  // 根据边框宽度从四边内缩填充区域；为 0 时单元格无缝衔接。
-  const inset = Math.min(currentLayout.gridLineWidth, cellRect.width / 2, cellRect.height / 2);
-
-  return {
-    height: Math.max(0, cellRect.height - inset * 2),
-    width: Math.max(0, cellRect.width - inset * 2),
-    x: cellRect.x + inset,
-    y: cellRect.y + inset,
-  };
-};
-
 const findInitialCursorIndex = (pattern: readonly string[], columns: number): number => {
   for (let rowIndex = 0; rowIndex < pattern.length; rowIndex += 1) {
     const columnIndex = (pattern[rowIndex] ?? "").indexOf("1");
@@ -303,51 +270,6 @@ const gridStyle = computed<MatrixGridStyle>(() => {
     "--matrix-aspect": `${columns} / ${rows}`,
   };
 });
-
-const gridAriaLabel = computed<string>(() => {
-  return `${props.ariaLabel}，${pixelMatrix.rowsCount} 行 ${pixelMatrix.columns} 列交互式像素矩阵。聚焦后可使用方向键移动，回车或空格翻转。`;
-});
-
-const getGridLineCoordinate = (edge: number, maximum: number, lineWidth: number): number => {
-  const halfLineWidth = lineWidth / 2;
-
-  if (edge <= 0) {
-    return halfLineWidth;
-  }
-
-  if (edge >= maximum) {
-    return Math.max(halfLineWidth, maximum - halfLineWidth);
-  }
-
-  // 奇数设备像素边框需要偏移半像素，避免抗锯齿造成半透明边缘。
-  return edge + (lineWidth % 2 === 1 ? 0.5 : 0);
-};
-
-const drawGridLines = (currentLayout: CanvasLayout): void => {
-  if (!canvasContext || currentLayout.gridLineWidth <= 0) {
-    return;
-  }
-
-  canvasContext.save();
-  canvasContext.beginPath();
-  canvasContext.lineWidth = currentLayout.gridLineWidth;
-  canvasContext.strokeStyle = palette.border;
-
-  for (const edge of currentLayout.columnEdges) {
-    const x = getGridLineCoordinate(edge, currentLayout.width, currentLayout.gridLineWidth);
-    canvasContext.moveTo(x, 0);
-    canvasContext.lineTo(x, currentLayout.height);
-  }
-
-  for (const edge of currentLayout.rowEdges) {
-    const y = getGridLineCoordinate(edge, currentLayout.height, currentLayout.gridLineWidth);
-    canvasContext.moveTo(0, y);
-    canvasContext.lineTo(currentLayout.width, y);
-  }
-
-  canvasContext.stroke();
-  canvasContext.restore();
-};
 
 const drawFocusCursor = (currentLayout: CanvasLayout): void => {
   if (!canvasContext || !hasFocus.value || !showFocusCursor.value) {
@@ -420,18 +342,11 @@ const rebuildStaticLayer = (): void => {
         continue;
       }
 
-      const fillRect = getInsetCellRect(
-        {
-          height: y1 - y0,
-          width: x1 - x0,
-          x: x0,
-          y: y0,
-        },
-        layout,
-      );
+      const cellWidth = x1 - x0;
+      const cellHeight = y1 - y0;
 
-      if (fillRect.width > 0 && fillRect.height > 0) {
-        staticContext.fillRect(fillRect.x, fillRect.y, fillRect.width, fillRect.height);
+      if (cellWidth > 0 && cellHeight > 0) {
+        staticContext.fillRect(x0, y0, cellWidth, cellHeight);
       }
     }
   }
@@ -454,14 +369,12 @@ const updateStaticLayer = (changes: readonly PixelChange[]): void => {
     staticContext.clearRect(cellRect.x, cellRect.y, cellRect.width, cellRect.height);
 
     if (change.state === "1") {
-      const fillRect = getInsetCellRect(cellRect, layout);
-
-      if (fillRect.width <= 0 || fillRect.height <= 0) {
+      if (cellRect.width <= 0 || cellRect.height <= 0) {
         continue;
       }
 
       staticContext.fillStyle = palette.cellOn;
-      staticContext.fillRect(fillRect.x, fillRect.y, fillRect.width, fillRect.height);
+      staticContext.fillRect(cellRect.x, cellRect.y, cellRect.width, cellRect.height);
     }
   }
 
@@ -480,10 +393,6 @@ const finishSolutionPlayback = (playback: SolutionPlayback): void => {
 
   if (solutionPlaybacks.size === 0 && !pendingSolutionStart) {
     isSolutionPlaying.value = false;
-
-    if (playback.operationCount > 0 && disturbanceRecords.size === 0) {
-      statusMessage.value = `扩散完成，共应用 ${playback.operationCount} 次交互操作（含 ${playback.cheatCount} 次单点修正）。`;
-    }
   }
 };
 
@@ -512,7 +421,6 @@ const completeSolutionImmediately = (): void => {
 const beginSolutionPlayback = (
   operations: readonly PixelMatrixScheduledOperation[],
   options: {
-    cheatCount: number;
     operationCount: number;
     startDelayMs: number;
   },
@@ -522,7 +430,6 @@ const beginSolutionPlayback = (
   }
 
   const playback: SolutionPlayback = {
-    cheatCount: options.cheatCount,
     nextIndex: 0,
     operationCount: options.operationCount,
     operations,
@@ -532,9 +439,7 @@ const beginSolutionPlayback = (
   solutionPlaybacks.add(playback);
   solutionPlaybackCount.value = solutionPlaybacks.size;
   solveOperationCount.value = options.operationCount;
-  solveCheatCount.value = options.cheatCount;
   isSolutionPlaying.value = true;
-  nextAnimationFrameTimestamp = 0;
 
   if (prefersReducedMotion) {
     completePlaybackImmediately(playback);
@@ -553,7 +458,6 @@ const startInitialSolutionPlayback = (): void => {
   }
 
   beginSolutionPlayback(plannedSolutionOperations, {
-    cheatCount: solveCheatCount.value,
     operationCount: solveOperationCount.value,
     startDelayMs: SOLUTION_START_DELAY_MS,
   });
@@ -585,6 +489,101 @@ const advanceSolutionPlaybacks = (timestamp: number): void => {
   }
 };
 
+const computeCellHash = (row: number, column: number): number => {
+  let value = (row * 374761393 + column * 668265263) | 0;
+  value = ((value ^ (value >>> 13)) * 1274126177) | 0;
+  return ((value ^ (value >>> 16)) >>> 0) / 0xffffffff;
+};
+
+const buildWavefrontPlaybackOperations = (
+  targetPattern: readonly string[],
+  columns: number,
+  durationMs: number,
+  easingExponent: number,
+): readonly PixelMatrixScheduledOperation[] => {
+  const rows = targetPattern.length;
+
+  if (rows <= 0 || columns <= 0) {
+    return [];
+  }
+
+  const safeDuration = Math.max(0, durationMs);
+  const centerRow = (rows - 1) / 2;
+  const centerColumn = (columns - 1) / 2;
+  const maxRadius = Math.hypot(centerRow, centerColumn) || 1;
+  const scheduled: PixelMatrixScheduledOperation[] = [];
+
+  // 用单一真实操作序列驱动圆形波前：
+  // 标语像素到达时点亮并保持；背景像素按随进度衰减的密度和厚度成对点亮与熄灭。
+  for (let row = 0; row < rows; row += 1) {
+    const rowValue = targetPattern[row] ?? "";
+    const deltaRow = row - centerRow;
+
+    for (let column = 0; column < columns; column += 1) {
+      const distance = Math.hypot(deltaRow, column - centerColumn);
+      const enterTimeMs =
+        safeDuration === 0
+          ? 0
+          : applyScheduleEasing(distance / maxRadius, easingExponent) * safeDuration;
+      const isTargetLit = rowValue.charAt(column) === "1";
+
+      if (isTargetLit) {
+        scheduled.push({
+          column,
+          row,
+          timeMs: enterTimeMs,
+          type: "single",
+        });
+        continue;
+      }
+
+      const timeProgress = safeDuration > 0 ? clamp(enterTimeMs / safeDuration, 0, 1) : 1;
+      const waveDensity = clamp(
+        SOLUTION_WAVE_MAX_DENSITY -
+          (SOLUTION_WAVE_MAX_DENSITY - SOLUTION_WAVE_MIN_DENSITY) * timeProgress,
+        0,
+        1,
+      );
+
+      if (computeCellHash(row, column) >= waveDensity) {
+        continue;
+      }
+
+      const waveThickness =
+        SOLUTION_WAVE_MAX_THICKNESS_CELLS +
+        (SOLUTION_WAVE_MIN_THICKNESS_CELLS - SOLUTION_WAVE_MAX_THICKNESS_CELLS) * timeProgress;
+      const exitDistance = Math.min(maxRadius, distance + waveThickness);
+      const exitTimeMs =
+        safeDuration === 0
+          ? 0
+          : applyScheduleEasing(exitDistance / maxRadius, easingExponent) * safeDuration;
+
+      if (exitTimeMs <= enterTimeMs) {
+        continue;
+      }
+
+      scheduled.push({
+        column,
+        row,
+        timeMs: enterTimeMs,
+        type: "single",
+      });
+      scheduled.push({
+        column,
+        row,
+        timeMs: exitTimeMs,
+        type: "single",
+      });
+    }
+  }
+
+  scheduled.sort((left, right) => {
+    return left.timeMs - right.timeMs || left.row - right.row || left.column - right.column;
+  });
+
+  return scheduled;
+};
+
 const drawScene = (): void => {
   if (!canvasEl.value || !canvasContext || !layout || !staticCanvas) {
     return;
@@ -594,21 +593,11 @@ const drawScene = (): void => {
   canvasContext.clearRect(0, 0, canvasEl.value.width, canvasEl.value.height);
   canvasContext.drawImage(staticCanvas, 0, 0);
 
-  drawGridLines(layout);
   drawFocusCursor(layout);
 };
 
 const renderFrame = (timestamp: number): void => {
   animationFrameId = null;
-
-  if (
-    solutionPlaybacks.size > 0 &&
-    nextAnimationFrameTimestamp !== 0 &&
-    timestamp + FRAME_INTERVAL_TOLERANCE_MS < nextAnimationFrameTimestamp
-  ) {
-    scheduleNextAnimationFrame();
-    return;
-  }
 
   if (solutionPlaybacks.size > 0) {
     advanceSolutionPlaybacks(timestamp);
@@ -616,20 +605,9 @@ const renderFrame = (timestamp: number): void => {
 
   drawScene();
 
-  // 扩散播放期间按时间轴限帧，确保高刷新率屏幕仍以约 60 FPS 渲染。
+  // 扩散播放期间直接跟随浏览器 requestAnimationFrame 垂直刷新节奏渲染。
   if (solutionPlaybacks.size > 0) {
-    if (
-      nextAnimationFrameTimestamp === 0 ||
-      timestamp - nextAnimationFrameTimestamp > FRAME_INTERVAL_MS * 2
-    ) {
-      nextAnimationFrameTimestamp = timestamp + FRAME_INTERVAL_MS;
-    } else {
-      nextAnimationFrameTimestamp += FRAME_INTERVAL_MS;
-    }
-
     scheduleNextAnimationFrame();
-  } else {
-    nextAnimationFrameTimestamp = 0;
   }
 };
 
@@ -1160,7 +1138,6 @@ const resizeCanvas = (): void => {
   const devicePixelRatio = clamp(window.devicePixelRatio || 1, 1, MAX_DEVICE_PIXEL_RATIO);
   const backingWidth = Math.max(1, Math.round(rect.width * devicePixelRatio));
   const backingHeight = Math.max(1, Math.round(rect.height * devicePixelRatio));
-  const gridLineWidth = Math.max(0, GRID_BORDER_WIDTH_CSS * devicePixelRatio);
   const cursorLineWidth = clamp(Math.round(devicePixelRatio), 1, MAX_DEVICE_PIXEL_RATIO);
 
   if (canvas.width !== backingWidth || canvas.height !== backingHeight) {
@@ -1194,7 +1171,6 @@ const resizeCanvas = (): void => {
   layout = {
     columnEdges: buildEdges(backingWidth, columns),
     cursorLineWidth,
-    gridLineWidth,
     height: backingHeight,
     rowEdges: buildEdges(backingHeight, rows),
     width: backingWidth,
@@ -1276,7 +1252,6 @@ const toggleAtIndex = (index: number): void => {
   }
 
   updateStaticLayer(result.changes);
-  statusMessage.value = `已清除第 ${row + 1} 行、第 ${column + 1} 列周围 ${CLEAR_AREA_SIZE}×${CLEAR_AREA_SIZE} 区域。`;
   // 透明区域不写入恢复队列，改为由原有剩余图案随时间随机扩散回填；恢复定时器仅回收涟漪。
   scheduleDisturbanceRecovery(row, column, []);
   requestDraw();
@@ -1508,11 +1483,9 @@ const handleReset = (): void => {
   solutionPlaybackCount.value = 0;
   pendingSolutionStart = false;
   isSolutionPlaying.value = false;
-  nextAnimationFrameTimestamp = 0;
   pixelMatrix.reset();
   const { columns: effectiveColumns, pattern: effectivePattern } = resolveEffectiveMatrixInput();
   activeIndex.value = findInitialCursorIndex(effectivePattern, effectiveColumns);
-  statusMessage.value = "已恢复初始图案。";
   rebuildStaticLayer();
   requestDraw();
 };
@@ -1540,12 +1513,10 @@ const prepareSolutionState = (allowAutoSolve: boolean = props.autoSolve): void =
   solutionPlaybacks.clear();
   solutionPlaybackCount.value = 0;
   pendingSolutionStart = false;
-  nextAnimationFrameTimestamp = 0;
   lastHoveredCellIndex = null;
   showFocusCursor.value = false;
   isSolutionPlaying.value = false;
   solveOperationCount.value = 0;
-  solveCheatCount.value = 0;
   plannedSolutionOperations = [];
 
   const { columns: effectiveColumns, pattern: effectivePattern } = resolveEffectiveMatrixInput();
@@ -1555,24 +1526,16 @@ const prepareSolutionState = (allowAutoSolve: boolean = props.autoSolve): void =
     startFromZero: shouldAutoSolve,
   });
   activeIndex.value = findInitialCursorIndex(effectivePattern, effectiveColumns);
-  statusMessage.value = "";
   hasInitializedMatrix = true;
 
   if (shouldAutoSolve) {
-    const solveResult = solvePixelMatrixWithLeftEdgePerturbations(
-      pixelMatrix.currentRows,
+    plannedSolutionOperations = buildWavefrontPlaybackOperations(
       pixelMatrix.initialRows,
       pixelMatrix.columns,
-    );
-
-    solveOperationCount.value = solveResult.operations.length;
-    solveCheatCount.value = solveResult.cheatCount;
-    plannedSolutionOperations = scheduleOperationsFromCenter(
-      solveResult.operations,
-      pixelMatrix.rowsCount,
-      pixelMatrix.columns,
       Math.max(0, props.solveDurationMs),
+      props.solveEasingExponent,
     );
+    solveOperationCount.value = plannedSolutionOperations.length;
 
     if (plannedSolutionOperations.length > 0) {
       isSolutionPlaying.value = true;
@@ -1601,6 +1564,7 @@ watch(
     props.columns,
     props.fullScreen,
     props.solveDurationMs,
+    props.solveEasingExponent,
     ...props.initialPattern,
   ],
   () => {
@@ -1638,7 +1602,6 @@ onBeforeUnmount(() => {
     animationFrameId = null;
   }
 
-  nextAnimationFrameTimestamp = 0;
   window.removeEventListener("resize", resizeCanvas);
   resizeObserver?.disconnect();
   resizeObserver = null;
