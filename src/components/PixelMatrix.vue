@@ -1681,7 +1681,7 @@ defineExpose<PixelMatrixExposed>({
 
   outline: none;
   cursor: crosshair;
-  touch-action: none;
+  touch-action: pan-y;
   user-select: none;
   -webkit-user-select: none;
 }
