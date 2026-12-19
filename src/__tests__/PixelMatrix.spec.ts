@@ -292,7 +292,7 @@ describe("pixel matrix solver", () => {
 });
 
 describe("PixelMatrix", () => {
-  it("flips a cross when the mouse enters a new cell", async () => {
+  it("clears a 4x4 transparent area when the mouse enters a new cell", async () => {
     const pinia = createPinia();
     const wrapper = mount(PixelMatrix, {
       props: {
@@ -318,20 +318,16 @@ describe("PixelMatrix", () => {
 
     await dispatchPointerEvent(grid.element, "pointermove", 50, 50);
 
-    expect(store.currentRows).toEqual(["111", "101", "111"]);
+    expect(store.currentRows).toEqual(zeroPattern);
     expect(wrapper.get(".pixel-matrix__status").text()).toContain("第 1 行、第 1 列");
     expect(wrapper.find(".pixel-matrix__hint").exists()).toBe(false);
     expect(wrapper.find(".pixel-matrix__reset").exists()).toBe(false);
 
     await dispatchPointerEvent(grid.element, "pointermove", 60, 60);
-    expect(store.currentRows).toEqual(["111", "101", "111"]);
+    expect(store.currentRows).toEqual(zeroPattern);
 
     await dispatchPointerEvent(grid.element, "pointermove", 150, 150);
-    expect(store.currentRows).toEqual(singlePixelPattern);
-
-    await dispatchPointerEvent(grid.element, "pointerleave");
-    await dispatchPointerEvent(grid.element, "pointermove", 150, 150);
-    expect(store.currentRows).toEqual(["111", "101", "111"]);
+    expect(store.currentRows).toEqual(zeroPattern);
   });
 
   it("defaults to single-cell disturbance mode", async () => {
@@ -352,7 +348,7 @@ describe("PixelMatrix", () => {
 
     await dispatchPointerEvent(grid.element, "pointermove", 50, 50);
 
-    expect(store.currentRows).toEqual(["111", "111", "111"]);
+    expect(store.currentRows).toEqual(zeroPattern);
     expect(grid.attributes("data-disturbance-count")).toBe("1");
   });
 
@@ -381,7 +377,7 @@ describe("PixelMatrix", () => {
 
     await dispatchPointerEvent(grid.element, "pointermove", 50, 50);
 
-    expect(store.currentRows).toEqual(["111", "101", "111"]);
+    expect(store.currentRows).toEqual(zeroPattern);
     expect(grid.attributes("data-disturbance-count")).toBe("1");
     expect(exposed.getActiveDisturbances()).toEqual([
       expect.objectContaining({ column: 0, row: 0 }),
@@ -389,14 +385,56 @@ describe("PixelMatrix", () => {
 
     vi.advanceTimersByTime(499);
     await nextTick();
-    expect(store.currentRows).toEqual(["111", "101", "111"]);
     expect(grid.attributes("data-disturbance-count")).toBe("1");
 
     vi.advanceTimersByTime(1);
     await nextTick();
-    expect(store.currentRows).toEqual(singlePixelPattern);
     expect(grid.attributes("data-disturbance-count")).toBe("0");
     expect(grid.attributes("data-solution-playing")).toBe("false");
+
+    // 足够多轮自愈扩散后，被擦除的原图案会被完整重新填充。
+    vi.advanceTimersByTime(3000);
+    await nextTick();
+    expect(store.currentRows).toEqual(singlePixelPattern);
+  });
+
+  it("spreads disturbed pixels organically during the recovery window and restores exact state", async () => {
+    vi.useFakeTimers();
+
+    const largerZeroPattern: readonly string[] = Array.from({ length: 7 }, () => "0000000");
+    const pinia = createPinia();
+    const wrapper = mount(PixelMatrix, {
+      props: {
+        columns: 7,
+        disturbanceMode: "single",
+        initialPattern: largerZeroPattern,
+        recoveryDelayMs: 500,
+      },
+      global: {
+        plugins: [pinia],
+      },
+    });
+    const store = usePixelMatrixStore(pinia);
+    const grid = wrapper.get(".pixel-matrix__grid");
+
+    vi.spyOn(grid.element, "getBoundingClientRect").mockReturnValue(createRect(700, 700));
+    vi.spyOn(Math, "random").mockReturnValue(0.1);
+
+    await dispatchPointerEvent(grid.element, "pointermove", 350, 350);
+    const afterInitialDisturbance = store.currentRows.slice();
+    expect(afterInitialDisturbance).toEqual(largerZeroPattern);
+
+    // 等待一个扩散间隔（100ms）后，波前应向外扩散并修改真实矩阵状态。
+    vi.advanceTimersByTime(100);
+    await nextTick();
+    expect(store.currentRows).not.toEqual(afterInitialDisturbance);
+    expect(grid.attributes("data-disturbance-count")).toBe("1");
+
+    // 500ms 到期后，累计施加的扩散与回退操作被反向抵消，精确恢复初始图案。
+    vi.advanceTimersByTime(400);
+    await nextTick();
+    expect(store.currentRows).toEqual(largerZeroPattern);
+    expect(grid.attributes("data-disturbance-count")).toBe("0");
   });
 
   it("recovers multiple disturbances independently without resetting earlier timers", async () => {
@@ -423,23 +461,63 @@ describe("PixelMatrix", () => {
     vi.advanceTimersByTime(300);
 
     await dispatchPointerEvent(grid.element, "pointermove", 150, 150);
-    expect(store.currentRows).toEqual(singlePixelPattern);
     expect(grid.attributes("data-disturbance-count")).toBe("2");
 
     vi.advanceTimersByTime(200);
     await nextTick();
-    expect(store.currentRows).toEqual(["111", "101", "111"]);
     expect(grid.attributes("data-disturbance-count")).toBe("1");
 
     vi.advanceTimersByTime(299);
     await nextTick();
-    expect(store.currentRows).toEqual(["111", "101", "111"]);
     expect(grid.attributes("data-disturbance-count")).toBe("1");
 
     vi.advanceTimersByTime(1);
     await nextTick();
-    expect(store.currentRows).toEqual(singlePixelPattern);
     expect(grid.attributes("data-disturbance-count")).toBe("0");
+
+    vi.advanceTimersByTime(1000);
+    await nextTick();
+    expect(store.currentRows).toEqual(singlePixelPattern);
+  });
+
+  it("regrows erased pixels organically from remaining pattern until filled", async () => {
+    vi.useFakeTimers();
+
+    const solidBlockPattern: readonly string[] = Array.from({ length: 11 }, () => "1".repeat(11));
+    const pinia = createPinia();
+    const wrapper = mount(PixelMatrix, {
+      props: {
+        columns: 11,
+        disturbanceMode: "single",
+        initialPattern: solidBlockPattern,
+        recoveryDelayMs: 500,
+      },
+      global: {
+        plugins: [pinia],
+      },
+    });
+    const store = usePixelMatrixStore(pinia);
+    const grid = wrapper.get(".pixel-matrix__grid");
+
+    vi.spyOn(grid.element, "getBoundingClientRect").mockReturnValue(createRect(1100, 1100));
+    vi.spyOn(Math, "random").mockReturnValue(0.3);
+
+    await dispatchPointerEvent(grid.element, "pointermove", 550, 550);
+    const initialErasedLitCount = Number(grid.attributes("data-lit-count"));
+    expect(initialErasedLitCount).toBeLessThan(121);
+    expect(initialErasedLitCount).toBeGreaterThan(0);
+
+    // 经过一轮自愈扩散（100ms），被擦除缺口的边界像素开始被回填。
+    vi.advanceTimersByTime(100);
+    await nextTick();
+    const afterOneStepLitCount = Number(grid.attributes("data-lit-count"));
+    expect(afterOneStepLitCount).toBeGreaterThan(initialErasedLitCount);
+
+    // 再经过足够轮次后，所有被擦除部分全部重新填满。
+    vi.advanceTimersByTime(3000);
+    await nextTick();
+    expect(store.currentRows).toEqual(solidBlockPattern);
+    expect(grid.attributes("data-lit-count")).toBe("121");
   });
 
   it("triggers touch disturbances from pointermove instead of animation ticks", async () => {
@@ -466,7 +544,7 @@ describe("PixelMatrix", () => {
     expect(grid.attributes("data-disturbance-count")).toBe("0");
 
     await dispatchPointerEvent(grid.element, "pointermove", 50, 50, "touch", 1);
-    expect(store.currentRows).toEqual(["101", "010", "101"]);
+    expect(store.currentRows).toEqual(zeroPattern);
     expect(grid.attributes("data-disturbance-count")).toBe("1");
 
     await dispatchPointerEvent(grid.element, "pointermove", 60, 60, "touch", 1);
@@ -481,7 +559,7 @@ describe("PixelMatrix", () => {
 
     await dispatchPointerEvent(grid.element, "pointerdown", 50, 50, "touch", 2);
     await dispatchPointerEvent(grid.element, "pointerup", 50, 50, "touch", 2);
-    expect(store.currentRows).toEqual(["101", "010", "101"]);
+    expect(store.currentRows).toEqual(zeroPattern);
     expect(grid.attributes("data-disturbance-count")).toBe("3");
   });
 
@@ -491,7 +569,7 @@ describe("PixelMatrix", () => {
       props: {
         columns: 3,
         disturbanceMode: "cross",
-        initialPattern: zeroPattern,
+        initialPattern: singlePixelPattern,
       },
       global: {
         plugins: [pinia],
@@ -503,14 +581,14 @@ describe("PixelMatrix", () => {
     await grid.trigger("keydown", { key: "ArrowRight" });
     await grid.trigger("keydown", { key: "Enter" });
 
-    expect(store.currentRows).toEqual(["101", "010", "101"]);
-    expect(grid.attributes("data-lit-count")).toBe("5");
+    expect(store.currentRows).toEqual(zeroPattern);
+    expect(grid.attributes("data-lit-count")).toBe("0");
 
     const exposed = wrapper.vm as unknown as { reset: () => void };
     exposed.reset();
     await nextTick();
 
-    expect(store.currentRows).toEqual(zeroPattern);
-    expect(grid.attributes("data-lit-count")).toBe("0");
+    expect(store.currentRows).toEqual(singlePixelPattern);
+    expect(grid.attributes("data-lit-count")).toBe("5");
   });
 });

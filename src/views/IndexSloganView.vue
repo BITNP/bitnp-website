@@ -3,6 +3,7 @@
     <div class="hero-content">
       <PixelMatrix
         auto-solve
+        full-screen
         :columns="SLOGAN_MATRIX_COLUMNS"
         :disturbance-mode="DISTURBANCE_MODE"
         :initial-pattern="SLOGAN_INITIAL_PATTERN"
@@ -36,14 +37,8 @@ const DISTURBANCE_RECOVERY_DELAY_MS: number = 500;
 }
 
 .hero-content {
-  width: min(100%, 1184px);
-  padding: 0 32px;
+  width: 100%;
+  height: 100%;
   box-sizing: border-box;
-}
-
-@media (max-width: 640px) {
-  .hero-content {
-    padding: 0 16px;
-  }
 }
 </style>

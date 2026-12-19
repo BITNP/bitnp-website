@@ -1,5 +1,5 @@
 <template>
-  <div class="pixel-matrix">
+  <div class="pixel-matrix" :class="{ 'pixel-matrix--fullscreen': props.fullScreen }">
     <div
       ref="gridEl"
       class="pixel-matrix__grid"
@@ -38,7 +38,6 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { CSSProperties } from "vue";
 import {
-  createRandomDisturbanceOperations,
   scheduleOperationsFromCenter,
   solvePixelMatrixWithLeftEdgePerturbations,
   usePixelMatrixStore,
@@ -48,7 +47,6 @@ import type {
   PixelMatrixDisturbanceMode,
   PixelMatrixOperation,
   PixelMatrixScheduledOperation,
-  PixelState,
 } from "@/store/pixelMatrix";
 
 interface PixelMatrixProps {
@@ -56,9 +54,17 @@ interface PixelMatrixProps {
   autoSolve?: boolean;
   columns: number;
   disturbanceMode?: PixelMatrixDisturbanceMode;
+  fullScreen?: boolean;
   initialPattern: readonly string[];
   recoveryDelayMs?: number;
   solveDurationMs?: number;
+}
+
+interface FullScreenGridMetrics {
+  columns: number;
+  offsetColumn: number;
+  offsetRow: number;
+  rows: number;
 }
 
 interface PixelMatrixExposed {
@@ -72,7 +78,11 @@ interface PixelMatrixDisturbanceSnapshot {
 }
 
 interface DisturbanceRecoveryRecord extends PixelMatrixDisturbanceSnapshot {
-  operations: readonly PixelMatrixOperation[];
+  activeRingCells: PixelMatrixDisturbanceSnapshot[];
+  mutationIntervalId: number | null;
+  operations: PixelMatrixOperation[];
+  ripplePhase: number;
+  rippleRadius: number;
   timeoutId: number;
 }
 
@@ -102,14 +112,6 @@ interface CellRect {
   y: number;
 }
 
-interface FlipAnimation {
-  duration: number;
-  fromState: PixelState;
-  index: number;
-  startedAt: number;
-  toState: PixelState;
-}
-
 interface SolutionPlayback {
   cheatCount: number;
   nextIndex: number;
@@ -118,12 +120,43 @@ interface SolutionPlayback {
   startedAt: number;
 }
 
-const FLIP_DURATION_MS = 280;
-const DEFAULT_RECOVERY_DELAY_MS = 500;
-const DISTURBANCE_BRUSH_RADIUS = 2;
-const DISTURBANCE_BRUSH_SIZE = DISTURBANCE_BRUSH_RADIUS * 2 + 1;
+const DEFAULT_RECOVERY_DELAY_MS = 200;
+// 鼠标圆形擦除范围半径（单位：像素格）。
+const CLEAR_AREA_RADIUS = 3;
+const CLEAR_AREA_SIZE = CLEAR_AREA_RADIUS * 2 + 1;
+// 自愈扩散步进间隔（ms），数值越小恢复越快。
+const REGROW_INTERVAL_MS = 80;
+// 自愈扩散概率：正交邻接、斜向邻接、孤岛随机萌发。
+const REGROW_ORTHOGONAL_CHANCE = 0.25;
+const REGROW_DIAGONAL_CHANCE = 0.14;
+const REGROW_ISLAND_SEED_CHANCE = 0.2;
+const REGROW_NEIGHBORS: readonly (readonly [number, number, boolean])[] = [
+  [-1, 0, true],
+  [1, 0, true],
+  [0, -1, true],
+  [0, 1, true],
+  [-1, -1, false],
+  [-1, 1, false],
+  [1, -1, false],
+  [1, 1, false],
+];
+const DISTURBANCE_MUTATION_INTERVAL_MS = 100;
+const DISTURBANCE_MAX_SPREAD_RADIUS = 8;
+const RIPPLE_TRIGGER_CHANCE = 0.4;
+const RIPPLE_INITIAL_RADIUS = 1;
+const RIPPLE_RADIUS_STEP = 1.45;
+const RIPPLE_HALF_BAND = 0.78;
+const RIPPLE_WOBBLE_AMPLITUDE = 0.48;
+const RIPPLE_SPAWN_MIN_CHANCE = 0.22;
+const RIPPLE_SPAWN_DECAY = 0.85;
+const RIPPLE_FADE_BASE_CHANCE = 0.78;
+const RIPPLE_FADE_GROWTH = 0.2;
+const FULL_SCREEN_MAX_CONTENT_WIDTH_CSS = 1120;
+const FULL_SCREEN_HORIZONTAL_PADDING_DESKTOP_CSS = 32;
+const FULL_SCREEN_HORIZONTAL_PADDING_MOBILE_CSS = 16;
+const FULL_SCREEN_MOBILE_BREAKPOINT_CSS = 640;
 const SOLUTION_START_DELAY_MS = 320;
-const GRID_BORDER_WIDTH_CSS = 0.5;
+const GRID_BORDER_WIDTH_CSS = 0;
 const MAX_DEVICE_PIXEL_RATIO = 2;
 const TARGET_FPS = 60;
 const FRAME_INTERVAL_MS = 1000 / TARGET_FPS;
@@ -139,6 +172,7 @@ const props = withDefaults(defineProps<PixelMatrixProps>(), {
   ariaLabel: "BITNP 理念像素矩阵",
   autoSolve: false,
   disturbanceMode: "single",
+  fullScreen: false,
   recoveryDelayMs: DEFAULT_RECOVERY_DELAY_MS,
   solveDurationMs: 2400,
 });
@@ -156,8 +190,9 @@ const solveOperationCount = ref<number>(0);
 const solveCheatCount = ref<number>(0);
 const disturbanceCount = ref<number>(0);
 
-const flipAnimations = new Map<number, FlipAnimation>();
 const disturbanceRecords = new Set<DisturbanceRecoveryRecord>();
+const erasedCells = new Set<number>();
+let regrowIntervalId: number | null = null;
 
 let palette: MatrixPalette = resolvePalette();
 let canvasContext: CanvasRenderingContext2D | null = null;
@@ -175,6 +210,8 @@ let pendingSolutionStart = false;
 let resizeObserver: ResizeObserver | null = null;
 let reducedMotionQuery: MediaQueryList | null = null;
 let prefersReducedMotion = false;
+let fullScreenGrid: FullScreenGridMetrics | null = null;
+let hasInitializedMatrix = false;
 
 function resolvePalette(): MatrixPalette {
   if (typeof window === "undefined") {
@@ -196,16 +233,6 @@ function resolvePalette(): MatrixPalette {
 
 const clamp = (value: number, minimum: number, maximum: number): number => {
   return Math.min(maximum, Math.max(minimum, value));
-};
-
-const easeInOutCubic = (value: number): number => {
-  const safeValue = clamp(value, 0, 1);
-
-  if (safeValue < 0.5) {
-    return 4 * safeValue ** 3;
-  }
-
-  return 1 - (-2 * safeValue + 2) ** 3 / 2;
 };
 
 const buildEdges = (size: number, count: number): number[] => {
@@ -245,7 +272,7 @@ const getCellRect = (index: number, currentLayout: CanvasLayout): CellRect | nul
 };
 
 const getInsetCellRect = (cellRect: CellRect, currentLayout: CanvasLayout): CellRect => {
-  // 按 0.5px 边框宽度从四边内缩填充区域，形成透明分隔。
+  // 根据边框宽度从四边内缩填充区域；为 0 时单元格无缝衔接。
   const inset = Math.min(currentLayout.gridLineWidth, cellRect.width / 2, cellRect.height / 2);
 
   return {
@@ -297,7 +324,7 @@ const getGridLineCoordinate = (edge: number, maximum: number, lineWidth: number)
 };
 
 const drawGridLines = (currentLayout: CanvasLayout): void => {
-  if (!canvasContext) {
+  if (!canvasContext || currentLayout.gridLineWidth <= 0) {
     return;
   }
 
@@ -349,40 +376,6 @@ const drawFocusCursor = (currentLayout: CanvasLayout): void => {
     Math.max(1, cellRect.height - inset * 2),
   );
   canvasContext.restore();
-};
-
-const drawFlipCell = (
-  animation: FlipAnimation,
-  progress: number,
-  currentLayout: CanvasLayout,
-): void => {
-  if (!canvasContext) {
-    return;
-  }
-
-  const cellRect = getCellRect(animation.index, currentLayout);
-
-  if (!cellRect) {
-    return;
-  }
-
-  canvasContext.clearRect(cellRect.x, cellRect.y, cellRect.width, cellRect.height);
-  const fillRect = getInsetCellRect(cellRect, currentLayout);
-
-  const easedProgress = easeInOutCubic(progress);
-  const scaleX = Math.abs(Math.cos(Math.PI * easedProgress));
-  const tileWidth = fillRect.width * scaleX;
-  const state = progress < 0.5 ? animation.fromState : animation.toState;
-
-  if (tileWidth > 0.01 && fillRect.height > 0 && state === "1") {
-    canvasContext.fillStyle = palette.cellOn;
-    canvasContext.fillRect(
-      fillRect.x + (fillRect.width - tileWidth) / 2,
-      fillRect.y,
-      tileWidth,
-      fillRect.height,
-    );
-  }
 };
 
 const rebuildStaticLayer = (): void => {
@@ -475,28 +468,10 @@ const updateStaticLayer = (changes: readonly PixelChange[]): void => {
   staticContext.restore();
 };
 
-const applySolutionOperations = (
-  operations: readonly PixelMatrixOperation[],
-  animationStartedAt: number,
-  animate: boolean,
-): void => {
+const applySolutionOperations = (operations: readonly PixelMatrixOperation[]): void => {
   const result = pixelMatrix.applyOperations(operations);
 
   updateStaticLayer(result.changes);
-
-  if (!animate) {
-    return;
-  }
-
-  for (const change of result.changes) {
-    flipAnimations.set(change.index, {
-      duration: FLIP_DURATION_MS,
-      fromState: change.previousState,
-      index: change.index,
-      startedAt: animationStartedAt,
-      toState: change.state,
-    });
-  }
 };
 
 const finishSolutionPlayback = (playback: SolutionPlayback): void => {
@@ -516,7 +491,7 @@ const completePlaybackImmediately = (playback: SolutionPlayback): void => {
   const remainingOperations = playback.operations.slice(playback.nextIndex);
 
   if (remainingOperations.length > 0) {
-    applySolutionOperations(remainingOperations, performance.now(), false);
+    applySolutionOperations(remainingOperations);
   }
 
   finishSolutionPlayback(playback);
@@ -527,7 +502,6 @@ const completeSolutionImmediately = (): void => {
     completePlaybackImmediately(playback);
   }
 
-  flipAnimations.clear();
   requestDraw();
 
   if (pendingSolutionStart) {
@@ -602,7 +576,7 @@ const advanceSolutionPlaybacks = (timestamp: number): void => {
     }
 
     if (batch.length > 0) {
-      applySolutionOperations(batch, timestamp, true);
+      applySolutionOperations(batch);
     }
 
     if (playback.nextIndex >= playback.operations.length) {
@@ -611,41 +585,24 @@ const advanceSolutionPlaybacks = (timestamp: number): void => {
   }
 };
 
-const drawScene = (timestamp: number): boolean => {
+const drawScene = (): void => {
   if (!canvasEl.value || !canvasContext || !layout || !staticCanvas) {
-    return false;
+    return;
   }
 
   canvasContext.setTransform(1, 0, 0, 1, 0, 0);
   canvasContext.clearRect(0, 0, canvasEl.value.width, canvasEl.value.height);
   canvasContext.drawImage(staticCanvas, 0, 0);
 
-  let hasActiveAnimations = false;
-
-  for (const animation of flipAnimations.values()) {
-    const elapsed = Math.max(0, timestamp - animation.startedAt);
-    const progress = Math.min(1, elapsed / animation.duration);
-
-    if (progress >= 1) {
-      flipAnimations.delete(animation.index);
-      continue;
-    }
-
-    drawFlipCell(animation, progress, layout);
-    hasActiveAnimations = true;
-  }
-
   drawGridLines(layout);
   drawFocusCursor(layout);
-
-  return hasActiveAnimations;
 };
 
 const renderFrame = (timestamp: number): void => {
   animationFrameId = null;
 
   if (
-    (flipAnimations.size > 0 || solutionPlaybacks.size > 0) &&
+    solutionPlaybacks.size > 0 &&
     nextAnimationFrameTimestamp !== 0 &&
     timestamp + FRAME_INTERVAL_TOLERANCE_MS < nextAnimationFrameTimestamp
   ) {
@@ -657,10 +614,10 @@ const renderFrame = (timestamp: number): void => {
     advanceSolutionPlaybacks(timestamp);
   }
 
-  const hasActiveAnimations = drawScene(timestamp);
+  drawScene();
 
-  // 动画期间按时间轴限帧，确保高刷新率屏幕仍以约 60 FPS 渲染。
-  if (hasActiveAnimations || solutionPlaybacks.size > 0) {
+  // 扩散播放期间按时间轴限帧，确保高刷新率屏幕仍以约 60 FPS 渲染。
+  if (solutionPlaybacks.size > 0) {
     if (
       nextAnimationFrameTimestamp === 0 ||
       timestamp - nextAnimationFrameTimestamp > FRAME_INTERVAL_MS * 2
@@ -692,35 +649,17 @@ const requestDraw = (): void => {
   scheduleNextAnimationFrame();
 };
 
-const animatePixelChanges = (
-  changes: readonly PixelChange[],
-  startedAt: number = performance.now(),
-): void => {
-  if (changes.length === 0) {
-    return;
+const clearDisturbanceMutationTimer = (record: DisturbanceRecoveryRecord): void => {
+  if (record.mutationIntervalId !== null && typeof window !== "undefined") {
+    window.clearInterval(record.mutationIntervalId);
+    record.mutationIntervalId = null;
   }
-
-  if (prefersReducedMotion) {
-    flipAnimations.clear();
-    requestDraw();
-    return;
-  }
-
-  for (const change of changes) {
-    flipAnimations.set(change.index, {
-      duration: FLIP_DURATION_MS,
-      fromState: change.previousState,
-      index: change.index,
-      startedAt,
-      toState: change.state,
-    });
-  }
-
-  requestDraw();
 };
 
 const clearDisturbances = (): void => {
   for (const record of disturbanceRecords) {
+    clearDisturbanceMutationTimer(record);
+
     if (typeof window !== "undefined") {
       window.clearTimeout(record.timeoutId);
     }
@@ -737,15 +676,320 @@ const getActiveDisturbances = (): readonly PixelMatrixDisturbanceSnapshot[] => {
   }));
 };
 
-const recoverDisturbance = (record: DisturbanceRecoveryRecord): void => {
-  const result = pixelMatrix.applyOperations(record.operations);
+const mutateDisturbance = (record: DisturbanceRecoveryRecord): void => {
+  const columns = pixelMatrix.columns;
+  const rows = pixelMatrix.rowsCount;
+
+  if (
+    columns <= 0 ||
+    rows <= 0 ||
+    record.row < 0 ||
+    record.row >= rows ||
+    record.column < 0 ||
+    record.column >= columns
+  ) {
+    return;
+  }
+
+  const nextRadius = record.rippleRadius + RIPPLE_RADIUS_STEP;
+  const radiusProgress = clamp(nextRadius / DISTURBANCE_MAX_SPREAD_RADIUS, 0, 1);
+  const rippleOperations: PixelMatrixOperation[] = [];
+  const nextRingCells: PixelMatrixDisturbanceSnapshot[] = [];
+
+  // 先让上一环像素按概率衰减退去，半径越大退去概率越高，形成涟漪消散感。
+  const fadeChance = clamp(RIPPLE_FADE_BASE_CHANCE + radiusProgress * RIPPLE_FADE_GROWTH, 0, 1);
+
+  for (const cell of record.activeRingCells) {
+    if (Math.random() < fadeChance) {
+      rippleOperations.push({
+        column: cell.column,
+        row: cell.row,
+        type: "single",
+      });
+    } else {
+      nextRingCells.push(cell);
+    }
+  }
+
+  if (nextRadius <= DISTURBANCE_MAX_SPREAD_RADIUS) {
+    const scanRadius = Math.ceil(nextRadius + RIPPLE_HALF_BAND + RIPPLE_WOBBLE_AMPLITUDE);
+    const minRow = Math.max(0, record.row - scanRadius);
+    const maxRow = Math.min(rows - 1, record.row + scanRadius);
+    const minColumn = Math.max(0, record.column - scanRadius);
+    const maxColumn = Math.min(columns - 1, record.column + scanRadius);
+    const spawnChance = clamp(
+      1 - radiusProgress * RIPPLE_SPAWN_DECAY,
+      RIPPLE_SPAWN_MIN_CHANCE,
+      0.96,
+    );
+    const activeCellKeys = new Set<number>(
+      nextRingCells.map((cell) => cell.row * columns + cell.column),
+    );
+
+    // 扫描环形区域并叠加低频角向起伏，使用单点翻转保持环带轮廓平滑、避免雪花噪点。
+    for (let cellRow = minRow; cellRow <= maxRow; cellRow += 1) {
+      const deltaRow = cellRow - record.row;
+
+      for (let cellColumn = minColumn; cellColumn <= maxColumn; cellColumn += 1) {
+        const deltaColumn = cellColumn - record.column;
+        const distance = Math.hypot(deltaRow, deltaColumn);
+        const angle = Math.atan2(deltaRow, deltaColumn);
+        const radialWobble = Math.sin(angle * 3 + record.ripplePhase) * RIPPLE_WOBBLE_AMPLITUDE;
+        const ringOffset = Math.abs(distance - (nextRadius + radialWobble));
+
+        if (ringOffset > RIPPLE_HALF_BAND) {
+          continue;
+        }
+
+        const key = cellRow * columns + cellColumn;
+
+        if (activeCellKeys.has(key) || Math.random() >= spawnChance) {
+          continue;
+        }
+
+        activeCellKeys.add(key);
+        nextRingCells.push({
+          column: cellColumn,
+          row: cellRow,
+        });
+        rippleOperations.push({
+          column: cellColumn,
+          row: cellRow,
+          type: "single",
+        });
+      }
+    }
+  }
+
+  record.rippleRadius = nextRadius;
+  record.activeRingCells = nextRingCells;
+
+  if (rippleOperations.length === 0) {
+    return;
+  }
+
+  // 记录涟漪扩散中每次施加的操作，到期时再次应用即可利用异或自反性精确恢复原图案。
+  record.operations.push(...rippleOperations);
+  const result = pixelMatrix.applyOperations(rippleOperations);
 
   if (result.changes.length === 0) {
     return;
   }
 
   updateStaticLayer(result.changes);
-  animatePixelChanges(result.changes);
+  requestDraw();
+};
+
+const clearRegrowTimer = (): void => {
+  if (regrowIntervalId !== null && typeof window !== "undefined") {
+    window.clearInterval(regrowIntervalId);
+    regrowIntervalId = null;
+  }
+};
+
+const clearErasedCells = (): void => {
+  clearRegrowTimer();
+  erasedCells.clear();
+};
+
+const stepRegrow = (): void => {
+  const columns = pixelMatrix.columns;
+  const rows = pixelMatrix.rowsCount;
+
+  if (columns <= 0 || rows <= 0 || erasedCells.size === 0 || isSolutionPlaying.value) {
+    clearRegrowTimer();
+    return;
+  }
+
+  const initialRows = pixelMatrix.initialRows;
+  const currentRows = pixelMatrix.currentRows;
+  const pendingIndices: number[] = [];
+  const toRegrow: number[] = [];
+
+  for (const index of Array.from(erasedCells)) {
+    const row = Math.floor(index / columns);
+    const column = index % columns;
+    const isTargetLit = initialRows[row]?.charAt(column) === "1";
+    const isCurrentlyLit = currentRows[row]?.charAt(column) === "1";
+
+    if (!isTargetLit) {
+      erasedCells.delete(index);
+      continue;
+    }
+
+    if (isCurrentlyLit) {
+      erasedCells.delete(index);
+      continue;
+    }
+
+    pendingIndices.push(index);
+
+    let hasOrthogonalNeighbor = false;
+    let hasDiagonalNeighbor = false;
+
+    for (const [rowOffset, columnOffset, isOrthogonal] of REGROW_NEIGHBORS) {
+      const neighborRow = row + rowOffset;
+      const neighborColumn = column + columnOffset;
+
+      if (
+        neighborRow < 0 ||
+        neighborRow >= rows ||
+        neighborColumn < 0 ||
+        neighborColumn >= columns
+      ) {
+        continue;
+      }
+
+      if (currentRows[neighborRow]?.charAt(neighborColumn) === "1") {
+        if (isOrthogonal) {
+          hasOrthogonalNeighbor = true;
+          break;
+        }
+
+        hasDiagonalNeighbor = true;
+      }
+    }
+
+    // 优先从与原有剩余图案相邻的边界随机向缺口蔓延，模拟有机自愈扩散。
+    if (hasOrthogonalNeighbor && Math.random() < REGROW_ORTHOGONAL_CHANCE) {
+      toRegrow.push(index);
+    } else if (
+      !hasOrthogonalNeighbor &&
+      hasDiagonalNeighbor &&
+      Math.random() < REGROW_DIAGONAL_CHANCE
+    ) {
+      toRegrow.push(index);
+    }
+  }
+
+  // 若整块图案被完全擦成孤岛（无任何相邻已填充像素），随机萌发种子确保最终能填满。
+  if (toRegrow.length === 0 && pendingIndices.length > 0) {
+    let seededAny = false;
+
+    for (const index of pendingIndices) {
+      if (Math.random() < REGROW_ISLAND_SEED_CHANCE) {
+        toRegrow.push(index);
+        seededAny = true;
+      }
+    }
+
+    if (!seededAny) {
+      const fallbackIndex = pendingIndices[Math.floor(Math.random() * pendingIndices.length)];
+
+      if (fallbackIndex !== undefined) {
+        toRegrow.push(fallbackIndex);
+      }
+    }
+  }
+
+  if (toRegrow.length === 0) {
+    if (erasedCells.size === 0) {
+      clearRegrowTimer();
+    }
+
+    return;
+  }
+
+  const regrowOperations: PixelMatrixOperation[] = toRegrow.map((cellIndex) => ({
+    column: cellIndex % columns,
+    row: Math.floor(cellIndex / columns),
+    type: "single",
+  }));
+
+  for (const cellIndex of toRegrow) {
+    erasedCells.delete(cellIndex);
+  }
+
+  const result = pixelMatrix.applyOperations(regrowOperations);
+
+  if (result.changes.length > 0) {
+    updateStaticLayer(result.changes);
+    requestDraw();
+  }
+
+  if (erasedCells.size === 0) {
+    clearRegrowTimer();
+  }
+};
+
+const ensureRegrowTimer = (): void => {
+  if (
+    regrowIntervalId !== null ||
+    typeof window === "undefined" ||
+    erasedCells.size === 0 ||
+    isSolutionPlaying.value
+  ) {
+    return;
+  }
+
+  regrowIntervalId = window.setInterval(() => {
+    stepRegrow();
+  }, REGROW_INTERVAL_MS);
+};
+
+const recoverDisturbance = (record: DisturbanceRecoveryRecord): void => {
+  const columns = pixelMatrix.columns;
+  const rows = pixelMatrix.rowsCount;
+
+  if (columns <= 0 || rows <= 0 || record.operations.length === 0) {
+    return;
+  }
+
+  const initialRows = pixelMatrix.initialRows;
+  const currentRows = pixelMatrix.currentRows;
+  const visitedIndices = new Set<number>();
+  const restoreOperations: PixelMatrixOperation[] = [];
+
+  // 到期时不盲目反向翻转，而是直接将涟漪触及的像素设回原图应有状态。
+  for (const operation of record.operations) {
+    if (
+      operation.row < 0 ||
+      operation.row >= rows ||
+      operation.column < 0 ||
+      operation.column >= columns
+    ) {
+      continue;
+    }
+
+    const index = operation.row * columns + operation.column;
+
+    if (visitedIndices.has(index)) {
+      continue;
+    }
+
+    visitedIndices.add(index);
+
+    const isTargetLit = initialRows[operation.row]?.charAt(operation.column) === "1";
+    const isCurrentlyLit = currentRows[operation.row]?.charAt(operation.column) === "1";
+
+    if (isTargetLit === isCurrentlyLit) {
+      continue;
+    }
+
+    // 仍处于擦除待自愈队列中的原图案像素交由自愈扩散填充，其余像素直接归位。
+    if (isTargetLit && erasedCells.has(index)) {
+      continue;
+    }
+
+    restoreOperations.push({
+      column: operation.column,
+      row: operation.row,
+      type: "single",
+    });
+  }
+
+  if (restoreOperations.length === 0) {
+    return;
+  }
+
+  const result = pixelMatrix.applyOperations(restoreOperations);
+
+  if (result.changes.length === 0) {
+    return;
+  }
+
+  updateStaticLayer(result.changes);
+  requestDraw();
 };
 
 const scheduleDisturbanceRecovery = (
@@ -761,13 +1005,28 @@ const scheduleDisturbanceRecovery = (
     ? Math.max(0, props.recoveryDelayMs)
     : DEFAULT_RECOVERY_DELAY_MS;
   const record: DisturbanceRecoveryRecord = {
+    activeRingCells: [],
     column,
-    operations,
+    mutationIntervalId: null,
+    operations: [...operations],
+    ripplePhase: Math.random() * Math.PI * 2,
+    rippleRadius: RIPPLE_INITIAL_RADIUS,
     row,
     timeoutId: 0,
   };
 
+  if (
+    !prefersReducedMotion &&
+    delay > DISTURBANCE_MUTATION_INTERVAL_MS &&
+    Math.random() < RIPPLE_TRIGGER_CHANCE
+  ) {
+    record.mutationIntervalId = window.setInterval(() => {
+      mutateDisturbance(record);
+    }, DISTURBANCE_MUTATION_INTERVAL_MS);
+  }
+
   record.timeoutId = window.setTimeout(() => {
+    clearDisturbanceMutationTimer(record);
     disturbanceRecords.delete(record);
     disturbanceCount.value = disturbanceRecords.size;
     recoverDisturbance(record);
@@ -775,6 +1034,89 @@ const scheduleDisturbanceRecovery = (
 
   disturbanceRecords.add(record);
   disturbanceCount.value = disturbanceRecords.size;
+};
+
+const computeFullScreenGrid = (
+  viewportWidth: number,
+  viewportHeight: number,
+  patternColumns: number,
+  patternRows: number,
+): FullScreenGridMetrics => {
+  const safePatternColumns = Math.max(1, patternColumns);
+  const safePatternRows = Math.max(1, patternRows);
+  const horizontalPadding =
+    viewportWidth <= FULL_SCREEN_MOBILE_BREAKPOINT_CSS
+      ? FULL_SCREEN_HORIZONTAL_PADDING_MOBILE_CSS
+      : FULL_SCREEN_HORIZONTAL_PADDING_DESKTOP_CSS;
+  const maxSloganWidth = Math.max(
+    1,
+    Math.min(viewportWidth - horizontalPadding * 2, FULL_SCREEN_MAX_CONTENT_WIDTH_CSS),
+  );
+  const maxSloganHeight = Math.max(1, viewportHeight);
+  // 保持 slogan 原有的比例与尺寸约束，再以相同像素格尺寸铺满整个视口。
+  const cellSizeCss = Math.max(
+    0.5,
+    Math.min(maxSloganWidth / safePatternColumns, maxSloganHeight / safePatternRows),
+  );
+  const columns = Math.max(safePatternColumns, Math.ceil(viewportWidth / cellSizeCss));
+  const rows = Math.max(safePatternRows, Math.ceil(viewportHeight / cellSizeCss));
+  const offsetColumn = Math.floor((columns - safePatternColumns) / 2);
+  const offsetRow = Math.floor((rows - safePatternRows) / 2);
+
+  return {
+    columns,
+    offsetColumn,
+    offsetRow,
+    rows,
+  };
+};
+
+const embedPatternCentered = (
+  pattern: readonly string[],
+  patternColumns: number,
+  metrics: FullScreenGridMetrics,
+): readonly string[] => {
+  const safePatternColumns = Math.max(1, patternColumns);
+  const emptyRow = "0".repeat(metrics.columns);
+  const leftPadding = "0".repeat(Math.max(0, metrics.offsetColumn));
+  const rightPaddingLength = Math.max(
+    0,
+    metrics.columns - metrics.offsetColumn - safePatternColumns,
+  );
+  const rightPadding = "0".repeat(rightPaddingLength);
+
+  return Array.from({ length: metrics.rows }, (_, rowIndex) => {
+    const patternRowIndex = rowIndex - metrics.offsetRow;
+
+    if (patternRowIndex < 0 || patternRowIndex >= pattern.length) {
+      return emptyRow;
+    }
+
+    const sourceRow = pattern[patternRowIndex] ?? "";
+    const normalizedRow =
+      sourceRow.length >= safePatternColumns
+        ? sourceRow.slice(0, safePatternColumns)
+        : sourceRow.padEnd(safePatternColumns, "0");
+
+    return `${leftPadding}${normalizedRow}${rightPadding}`;
+  });
+};
+
+const resolveEffectiveMatrixInput = (): {
+  columns: number;
+  pattern: readonly string[];
+} => {
+  if (props.fullScreen && fullScreenGrid) {
+    return {
+      columns: fullScreenGrid.columns,
+      pattern: embedPatternCentered(props.initialPattern, props.columns, fullScreenGrid),
+    };
+  }
+
+  return {
+    columns: props.columns,
+    pattern: props.initialPattern,
+  };
 };
 
 const resizeCanvas = (): void => {
@@ -792,12 +1134,33 @@ const resizeCanvas = (): void => {
     return;
   }
 
+  if (props.fullScreen) {
+    const nextGrid = computeFullScreenGrid(
+      rect.width,
+      rect.height,
+      props.columns,
+      Math.max(1, props.initialPattern.length),
+    );
+    const gridChanged =
+      !fullScreenGrid ||
+      fullScreenGrid.columns !== nextGrid.columns ||
+      fullScreenGrid.rows !== nextGrid.rows ||
+      pixelMatrix.columns !== nextGrid.columns ||
+      pixelMatrix.rowsCount !== nextGrid.rows;
+
+    if (gridChanged) {
+      fullScreenGrid = nextGrid;
+      const shouldReplaySolve = !hasInitializedMatrix;
+      prepareSolutionState(shouldReplaySolve);
+    }
+  }
+
   const columns = Math.max(1, pixelMatrix.columns);
   const rows = Math.max(1, pixelMatrix.rowsCount);
   const devicePixelRatio = clamp(window.devicePixelRatio || 1, 1, MAX_DEVICE_PIXEL_RATIO);
   const backingWidth = Math.max(1, Math.round(rect.width * devicePixelRatio));
   const backingHeight = Math.max(1, Math.round(rect.height * devicePixelRatio));
-  const gridLineWidth = Math.max(0.5, GRID_BORDER_WIDTH_CSS * devicePixelRatio);
+  const gridLineWidth = Math.max(0, GRID_BORDER_WIDTH_CSS * devicePixelRatio);
   const cursorLineWidth = clamp(Math.round(devicePixelRatio), 1, MAX_DEVICE_PIXEL_RATIO);
 
   if (canvas.width !== backingWidth || canvas.height !== backingHeight) {
@@ -861,20 +1224,62 @@ const toggleAtIndex = (index: number): void => {
 
   const row = Math.floor(index / columns);
   const column = index % columns;
-  const operations = createRandomDisturbanceOperations(
-    index,
-    rows,
-    columns,
-    DISTURBANCE_BRUSH_RADIUS,
-    props.disturbanceMode,
-  );
+  const operations: PixelMatrixOperation[] = [];
+
+  // 将鼠标圆形半径范围内已填充的像素置为透明。
+  const radiusSquared = CLEAR_AREA_RADIUS * CLEAR_AREA_RADIUS;
+
+  for (let rowOffset = -CLEAR_AREA_RADIUS; rowOffset <= CLEAR_AREA_RADIUS; rowOffset += 1) {
+    const targetRow = row + rowOffset;
+
+    if (targetRow < 0 || targetRow >= rows) {
+      continue;
+    }
+
+    const rowValue = pixelMatrix.currentRows[targetRow] ?? "";
+
+    for (
+      let columnOffset = -CLEAR_AREA_RADIUS;
+      columnOffset <= CLEAR_AREA_RADIUS;
+      columnOffset += 1
+    ) {
+      if (rowOffset * rowOffset + columnOffset * columnOffset > radiusSquared) {
+        continue;
+      }
+
+      const targetColumn = column + columnOffset;
+
+      if (targetColumn < 0 || targetColumn >= columns) {
+        continue;
+      }
+
+      if (rowValue.charAt(targetColumn) === "1") {
+        operations.push({
+          column: targetColumn,
+          row: targetRow,
+          type: "single",
+        });
+      }
+    }
+  }
+
   const result = pixelMatrix.applyOperations(operations);
-  const disturbanceLabel = props.disturbanceMode === "single" ? "单点" : "十字";
+
+  for (const change of result.changes) {
+    if (change.state === "0") {
+      erasedCells.add(change.index);
+    }
+  }
+
+  if (erasedCells.size > 0) {
+    ensureRegrowTimer();
+  }
 
   updateStaticLayer(result.changes);
-  statusMessage.value = `已扰动第 ${row + 1} 行、第 ${column + 1} 列周围的 ${DISTURBANCE_BRUSH_SIZE}×${DISTURBANCE_BRUSH_SIZE} 区域，本次执行 ${operations.length} 个${disturbanceLabel}扰动中心。`;
-  scheduleDisturbanceRecovery(row, column, operations);
-  animatePixelChanges(result.changes);
+  statusMessage.value = `已清除第 ${row + 1} 行、第 ${column + 1} 列周围 ${CLEAR_AREA_SIZE}×${CLEAR_AREA_SIZE} 区域。`;
+  // 透明区域不写入恢复队列，改为由原有剩余图案随时间随机扩散回填；恢复定时器仅回收涟漪。
+  scheduleDisturbanceRecovery(row, column, []);
+  requestDraw();
 };
 
 const resolvePointerCellIndex = (event: MouseEvent, gridElement: HTMLElement): number | null => {
@@ -1098,14 +1503,15 @@ const handleGridBlur = (): void => {
 
 const handleReset = (): void => {
   clearDisturbances();
+  clearErasedCells();
   solutionPlaybacks.clear();
   solutionPlaybackCount.value = 0;
   pendingSolutionStart = false;
   isSolutionPlaying.value = false;
   nextAnimationFrameTimestamp = 0;
-  flipAnimations.clear();
   pixelMatrix.reset();
-  activeIndex.value = findInitialCursorIndex(props.initialPattern, props.columns);
+  const { columns: effectiveColumns, pattern: effectivePattern } = resolveEffectiveMatrixInput();
+  activeIndex.value = findInitialCursorIndex(effectivePattern, effectiveColumns);
   statusMessage.value = "已恢复初始图案。";
   rebuildStaticLayer();
   requestDraw();
@@ -1115,7 +1521,9 @@ const handleReducedMotionChange = (event: MediaQueryListEvent): void => {
   prefersReducedMotion = event.matches;
 
   if (prefersReducedMotion) {
-    flipAnimations.clear();
+    for (const record of disturbanceRecords) {
+      clearDisturbanceMutationTimer(record);
+    }
 
     if (solutionPlaybacks.size > 0 || pendingSolutionStart) {
       completeSolutionImmediately();
@@ -1126,12 +1534,12 @@ const handleReducedMotionChange = (event: MediaQueryListEvent): void => {
   requestDraw();
 };
 
-const prepareSolutionState = (): void => {
+const prepareSolutionState = (allowAutoSolve: boolean = props.autoSolve): void => {
   clearDisturbances();
+  clearErasedCells();
   solutionPlaybacks.clear();
   solutionPlaybackCount.value = 0;
   pendingSolutionStart = false;
-  flipAnimations.clear();
   nextAnimationFrameTimestamp = 0;
   lastHoveredCellIndex = null;
   showFocusCursor.value = false;
@@ -1140,13 +1548,17 @@ const prepareSolutionState = (): void => {
   solveCheatCount.value = 0;
   plannedSolutionOperations = [];
 
-  pixelMatrix.initialize(props.initialPattern, props.columns, {
-    startFromZero: props.autoSolve,
-  });
-  activeIndex.value = findInitialCursorIndex(props.initialPattern, props.columns);
-  statusMessage.value = "";
+  const { columns: effectiveColumns, pattern: effectivePattern } = resolveEffectiveMatrixInput();
+  const shouldAutoSolve = allowAutoSolve && props.autoSolve;
 
-  if (props.autoSolve) {
+  pixelMatrix.initialize(effectivePattern, effectiveColumns, {
+    startFromZero: shouldAutoSolve,
+  });
+  activeIndex.value = findInitialCursorIndex(effectivePattern, effectiveColumns);
+  statusMessage.value = "";
+  hasInitializedMatrix = true;
+
+  if (shouldAutoSolve) {
     const solveResult = solvePixelMatrixWithLeftEdgePerturbations(
       pixelMatrix.currentRows,
       pixelMatrix.initialRows,
@@ -1184,8 +1596,19 @@ watch(
 );
 
 watch(
-  () => [props.autoSolve, props.columns, props.solveDurationMs, ...props.initialPattern],
+  () => [
+    props.autoSolve,
+    props.columns,
+    props.fullScreen,
+    props.solveDurationMs,
+    ...props.initialPattern,
+  ],
   () => {
+    // 全屏模式下等待 onMounted 测量视口后再初始化，避免以小尺寸预计算一次无用开屏解。
+    if (props.fullScreen && !fullScreenGrid) {
+      return;
+    }
+
     prepareSolutionState();
   },
   { immediate: true },
@@ -1227,7 +1650,7 @@ onBeforeUnmount(() => {
   plannedSolutionOperations = [];
   isSolutionPlaying.value = false;
   clearDisturbances();
-  flipAnimations.clear();
+  clearErasedCells();
 });
 
 defineExpose<PixelMatrixExposed>({
@@ -1243,6 +1666,13 @@ defineExpose<PixelMatrixExposed>({
   margin: 0 auto;
 }
 
+.pixel-matrix--fullscreen {
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  margin: 0;
+}
+
 .pixel-matrix__grid {
   position: relative;
 
@@ -1254,6 +1684,12 @@ defineExpose<PixelMatrixExposed>({
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
+}
+
+.pixel-matrix--fullscreen .pixel-matrix__grid {
+  width: 100%;
+  height: 100%;
+  aspect-ratio: auto;
 }
 
 .pixel-matrix__grid:focus-visible {
