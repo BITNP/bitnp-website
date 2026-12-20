@@ -24,6 +24,16 @@
 
     <canvas ref="canvas" v-show="canvasVisible" class="hero-layer" aria-hidden="true"></canvas>
 
+    <div v-if="reducesMotion || failed" class="water-controls">
+      <button v-if="reducesMotion" type="button" :aria-pressed="playMotion" @click="toggleMotion">
+        {{ playMotion ? "停止水流特效" : "播放水流特效" }}
+      </button>
+      <template v-if="failed">
+        <span role="status">水流特效加载失败</span>
+        <button type="button" @click="reloadPage">刷新页面</button>
+      </template>
+    </div>
+
     <aside v-if="debug && canvasVisible" class="water-debug">
       <button type="button" :aria-expanded="gridVisible" @click="toggleGrid">网格</button>
       <div v-if="gridVisible" class="water-readout">
@@ -62,6 +72,9 @@ const slogan = ref<HTMLImageElement>();
 const canvas = ref<HTMLCanvasElement>();
 const grid = ref<HTMLCanvasElement>();
 const canvasVisible = ref<boolean>(false);
+const reducesMotion = ref<boolean>(false);
+const playMotion = ref<boolean>(false);
+const failed = ref<boolean>(false);
 const debug = ref<boolean>(false);
 const gridVisible = ref<boolean>(false);
 const testing = ref<boolean>(false);
@@ -75,7 +88,6 @@ let motion: MediaQueryList | undefined;
 let inView = true;
 let mounted = false;
 let initializing = false;
-let failed = false;
 let frameId = 0;
 let frameAt = 0;
 let layoutPending = true;
@@ -85,8 +97,27 @@ let gesture: TouchGesture | undefined;
 let intersection: IntersectionObserver | undefined;
 let resize: ResizeObserver | undefined;
 
+function motionEnabled(): boolean {
+  return !reducesMotion.value || playMotion.value;
+}
+
 function canRun(): boolean {
-  return mounted && inView && !motion?.matches && !document.hidden;
+  return mounted && inView && motionEnabled() && !document.hidden;
+}
+
+function syncMotion(): void {
+  reducesMotion.value = motion?.matches ?? false;
+  playMotion.value = false;
+  sync();
+}
+
+function toggleMotion(): void {
+  playMotion.value = !playMotion.value;
+  sync();
+}
+
+function reloadPage(): void {
+  window.location.reload();
 }
 
 function schedule(): void {
@@ -206,7 +237,7 @@ function toggleStress(): void {
 }
 
 async function initialize(): Promise<void> {
-  if (initializing || failed || !canvas.value) return;
+  if (initializing || failed.value || !canvas.value) return;
   initializing = true;
   const target = canvas.value;
   try {
@@ -218,7 +249,7 @@ async function initialize(): Promise<void> {
     layoutPending = true;
     sync();
   } catch {
-    failed = true;
+    if (mounted) failed.value = true;
   } finally {
     initializing = false;
   }
@@ -230,7 +261,7 @@ function sync(): void {
     frameId = frameAt = 0;
     clearPointer();
     stopStress();
-    if (motion?.matches) {
+    if (!motionEnabled()) {
       canvasVisible.value = false;
       animation?.finishIntro();
       animation?.resetWater();
@@ -256,7 +287,7 @@ function pointerDown(event: PointerEvent): void {
 
 function pointerMove(event: PointerEvent): void {
   if (!event.isPrimary || run || !animation || !canRun() || !scene.value || !slogan.value) return;
-  if (event.target instanceof Element && event.target.closest(".water-debug")) {
+  if (event.target instanceof Element && event.target.closest(".water-debug, .water-controls")) {
     clearPointer();
     return;
   }
@@ -300,8 +331,9 @@ function markLayout(): void {
 onMounted(() => {
   mounted = true;
   debug.value = new URLSearchParams(window.location.search).has("water-debug");
-  motion = window.matchMedia("(prefers-reduced-motion: reduce)");
-  motion.addEventListener("change", sync);
+  motion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+  if (motion?.addEventListener) motion.addEventListener("change", syncMotion);
+  else motion?.addListener(syncMotion);
   document.addEventListener("visibilitychange", sync);
   window.addEventListener("resize", markLayout);
   if (scene.value && typeof ResizeObserver === "function") {
@@ -315,13 +347,14 @@ onMounted(() => {
     });
     intersection.observe(scene.value);
   }
-  sync();
+  syncMotion();
 });
 
 onBeforeUnmount(() => {
   mounted = false;
   cancelAnimationFrame(frameId);
-  motion?.removeEventListener("change", sync);
+  if (motion?.removeEventListener) motion.removeEventListener("change", syncMotion);
+  else motion?.removeListener(syncMotion);
   document.removeEventListener("visibilitychange", sync);
   window.removeEventListener("resize", markLayout);
   resize?.disconnect();
@@ -377,6 +410,7 @@ onBeforeUnmount(() => {
   font-size: 0.75rem;
 }
 
+.water-controls button,
 .water-debug button,
 .water-readout {
   padding: 0.35rem 0.65rem;
@@ -387,8 +421,25 @@ onBeforeUnmount(() => {
   font: inherit;
 }
 
+.water-controls button,
 .water-debug button {
   cursor: pointer;
+}
+
+.water-controls {
+  position: absolute;
+  z-index: 1;
+  right: 1.25rem;
+  bottom: max(1.25rem, env(safe-area-inset-bottom));
+  left: 1.25rem;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 0.4rem;
+
+  color: var(--text);
+  font-size: 0.8rem;
 }
 
 .water-readout {
