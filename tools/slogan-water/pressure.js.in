@@ -1,0 +1,41 @@
+ // 通过连续数组访问相邻单元的压力；高负载时控制迭代次数。
+ var buffers;
+ function projectPressure(rebuild){
+  const n=HEAP32[1436808>>2],m=HEAP32[1436804>>2];
+  if(!buffers||buffers.p.buffer!==buffer){
+   const vec=i=>new Float64Array(buffer,i,32256);
+   buffers={p:vec(5562896),rhs:vec(5820944),inv:vec(11046416),ap:vec(10788368),r:vec(11304464),d:vec(11562512),
+    links:new Int32Array(buffer,6917648,4*64512),weight:new Float64Array(buffer,6917648,2*64512),speed:new Float64Array(buffer,7949856,5*64512-2),length:new Int32Array(buffer,7949876,10*64512-9)};
+  }
+  const {p,rhs,inv,ap,r,d,links,weight,speed,length}=buffers;
+  inv.fill(0,0,n);rhs.fill(0,0,n);ap.fill(0,0,n);
+  for(let i=0;i<n;i++)p[i]*=.8;
+  for(let i=0;i<m;i++){
+   const a=links[i*4],b=links[i*4+1],k=weight[i*2+1],flux=speed[i*5]*length[i*10];
+   rhs[a]-=flux;rhs[b]+=flux;inv[a]+=k;inv[b]+=k;
+   const force=k*(p[a]-p[b]);ap[a]+=force;ap[b]-=force;
+  }
+  let error=0;
+  for(let i=0;i<n;i++){
+   inv[i]=inv[i]>0?1/inv[i]:0;r[i]=rhs[i]-ap[i];d[i]=r[i]*inv[i];error+=r[i]*d[i];
+  }
+  const limit=n<4800?25:rebuild?6:12;
+  for(let it=0;it<limit&&error>1e-4;it++){
+   ap.fill(0,0,n);
+   for(let i=0;i<m;i++){
+    const a=links[i*4],b=links[i*4+1],f=weight[i*2+1]*(d[a]-d[b]);
+    ap[a]+=f;ap[b]-=f;
+   }
+   let curvature=0;for(let i=0;i<n;i++)curvature+=d[i]*ap[i];
+   if(curvature<1e-8)break;
+   const alpha=error/curvature;
+   let next=0;
+   for(let i=0;i<n;i++){
+    p[i]+=alpha*d[i];r[i]-=alpha*ap[i];next+=r[i]*r[i]*inv[i];
+   }
+   const ratio=next/error;
+   for(let i=0;i<n;i++)d[i]=r[i]*inv[i]+ratio*d[i];
+   error=next;
+  }
+  for(let i=0;i<m;i++)speed[5*i]-=weight[i*2+1]*(p[links[i*4+1]]-p[links[i*4]])/length[i*10];
+ }

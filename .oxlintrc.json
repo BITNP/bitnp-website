@@ -10,6 +10,7 @@
     "correctness": "error"
   },
   "rules": {},
+  "ignorePatterns": ["src/store/slogan-water/kernel.generated.js"],
   "env": {
     "builtin": true
   },
