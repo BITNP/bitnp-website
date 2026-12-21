@@ -88,7 +88,7 @@ describe("星座邻居网状连线", () => {
     expect(outputAlphas[0]).toBeGreaterThan(0);
   });
 
-  it("近距离邻居直接相连，超过连接距离不连，凝形和回收阶段不生成", () => {
+  it("近距离邻居直接相连，超过连接距离不连，炸开途中可提前布线，回收阶段不生成", () => {
     const nearX = new Float64Array([-10, 10]);
     const nearY = new Float64Array([0, 0]);
     const near = new ConstellationField(2, 500, 400, makeConfig(), 11);
@@ -104,7 +104,10 @@ describe("星座邻居网状连线", () => {
     const positions = makeGrid(4, 3, 25);
     const formed = new ConstellationField(positions.count, 500, 400, makeConfig(), 12);
     run(formed, positions.x, positions.y, 20, 0.1, true);
-    expect(formed.activeCount).toBe(0);
+    expect(formed.activeCount).toBeGreaterThan(0);
+    const hiddenPositions = new Float32Array(80 * 6);
+    const hiddenAlphas = new Float32Array(80 * 2);
+    expect(formed.writeVertices(hiddenPositions, hiddenAlphas, 80, 0.1)).toBe(0);
 
     const gathering = new ConstellationField(positions.count, 500, 400, makeConfig(), 12);
     run(gathering, positions.x, positions.y, 20, 1, false);

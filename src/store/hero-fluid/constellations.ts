@@ -182,13 +182,14 @@ export class ConstellationField {
       }
     }
 
-    if (!allowCreation || globalVisibility < 0.42) {
+    // 是否可见由 globalVisibility 控制；允许布线时尽早在炸开途中建立拓扑。
+    if (!allowCreation) {
       this.generationTimer = 0;
       this.generationIdle = true;
       return;
     }
 
-    // 第一次允许连线的当帧就生成一小批，让星座与像素缩小同步显形。
+    // 第一次允许连线的当帧立即生成，让连线与炸开同步生长。
     if (this.generationIdle) {
       this.generationIdle = false;
       this.generateLinks(positionsX, positionsY);

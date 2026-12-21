@@ -131,6 +131,16 @@ describe("HeroFluidEngine 分组星座", () => {
     engine.dispose();
   });
 
+  it("炸开途中且尚未完全显形时就开始建立连线", () => {
+    const { engine } = createTestEngine();
+    engine.setPageProgress(0.35);
+    engine.update(1 / 60);
+
+    expect(engine.getDebugSnapshot().morph).toBeLessThan(0.42);
+    expect(engine.getDebugSnapshot().links).toBeGreaterThan(0);
+    engine.dispose();
+  });
+
   it("环境态下鼠标悬停向附近节点连线，移出后立即清除", () => {
     const { engine, drawCalls } = createTestEngine(12000);
     const clientX = 500;

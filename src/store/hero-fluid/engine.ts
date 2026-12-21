@@ -9,7 +9,6 @@ import {
 import { AdaptivePixelFluid } from "./adaptiveFluid";
 import { ConstellationField, createConstellationConfig } from "./constellations";
 import {
-  HERO_DISSOLVE_END,
   MorphTimeline,
   easeExplode,
   isAmbientPointerPhase,
@@ -579,9 +578,9 @@ export class HeroFluidEngine {
     this.context.putImageData(this.imageData, 0, 0);
     this.drawConstellationStars(morph, band, nodeScale);
 
+    // 去程一开始就允许布线，让连线随炸开同步生长；回程只回收不再新建。
     const allowNewLinks =
-      isAmbientPointerPhase(this.pageProgress) ||
-      (direction >= 0 && morph >= 0.34 && this.pageProgress >= HERO_DISSOLVE_END * 0.3);
+      isAmbientPointerPhase(this.pageProgress) || (direction >= 0 && this.pageProgress > 0);
     this.constellations.update(this.linkX, this.linkY, dt, morph, allowNewLinks);
     const edgeCount = this.constellations.writeVertices(
       this.linkPositions,
