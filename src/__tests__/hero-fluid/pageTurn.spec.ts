@@ -4,6 +4,7 @@ import {
   MorphTimeline,
   SnapMotion,
   chooseSnapTarget,
+  easeExplode,
   easePageSlide,
   getPageTurnVisualState,
   isAmbientPointerPhase,
@@ -50,6 +51,28 @@ describe("非线性翻页视觉状态", () => {
 });
 
 describe("MorphTimeline 炸开与凝实", () => {
+  it("去程以最快速度起爆，抬升速度随进度单调衰减", () => {
+    expect(easeExplode(0)).toBe(0);
+    expect(easeExplode(HERO_DISSOLVE_END)).toBe(1);
+    expect(easeExplode(HERO_DISSOLVE_END * 0.1)).toBeGreaterThan(0.1);
+
+    const timeline = new MorphTimeline(0);
+    const step = HERO_DISSOLVE_END / 24;
+    let previousTarget = 0;
+    let previousDelta = Number.POSITIVE_INFINITY;
+
+    for (let index = 1; index <= 24; index += 1) {
+      const target = timeline.getTarget(index * step, 1);
+      const delta = target - previousTarget;
+      expect(delta).toBeGreaterThanOrEqual(0);
+      expect(delta).toBeLessThanOrEqual(previousDelta + 1e-12);
+      previousTarget = target;
+      previousDelta = delta;
+    }
+
+    expect(previousDelta).toBeLessThan(easeExplode(step));
+  });
+
   it("去程在 HERO_DISSOLVE_END 前基本散开并最终到达 1", () => {
     const timeline = new MorphTimeline(0);
     let p = 0;

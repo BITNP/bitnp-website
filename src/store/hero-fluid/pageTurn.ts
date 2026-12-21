@@ -37,6 +37,12 @@ export const easePageSlide = (progress: number): number => {
   return p * (1 - PAGE_EASE_OUT_WEIGHT) + easedOut * PAGE_EASE_OUT_WEIGHT;
 };
 
+/** 炸开从最快起步并持续减速，在 HERO_DISSOLVE_END 处平滑收尾。 */
+export const easeExplode = (progress: number): number => {
+  const remaining = 1 - clamp01(progress / HERO_DISSOLVE_END);
+  return 1 - remaining * Math.sqrt(remaining);
+};
+
 export const getPageTurnVisualState = (
   progress: number,
   viewportHeight: number,
@@ -71,7 +77,7 @@ export class MorphTimeline {
 
   constructor(initialProgress = 0) {
     const p = clamp01(initialProgress);
-    this.current = p >= 1 ? 1 : p <= 0 ? 0 : smoothstep(0, HERO_DISSOLVE_END, p);
+    this.current = p >= 1 ? 1 : p <= 0 ? 0 : easeExplode(p);
     this.lastDirection = 1;
   }
 
@@ -81,7 +87,7 @@ export class MorphTimeline {
 
   reset(progress = 0): void {
     const p = clamp01(progress);
-    this.current = p >= 1 ? 1 : p <= 0 ? 0 : smoothstep(0, HERO_DISSOLVE_END, p);
+    this.current = p >= 1 ? 1 : p <= 0 ? 0 : easeExplode(p);
     this.lastDirection = 1;
   }
 
@@ -102,7 +108,7 @@ export class MorphTimeline {
       return smoothstep(HERO_GATHER_START, 1, p);
     }
 
-    return smoothstep(0, HERO_DISSOLVE_END, p);
+    return easeExplode(p);
   }
 
   update(progress: number, dt: number, direction: TurnDirection): number {

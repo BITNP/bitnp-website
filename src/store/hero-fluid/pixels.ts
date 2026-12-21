@@ -5,7 +5,8 @@ export const PIXEL_MASK_WIDTH = 280;
 export const PIXEL_MASK_HEIGHT = 138;
 export const PIXEL_PITCH = 4;
 export const SLOGAN_REFERENCE_WIDTH = 1120;
-export const PIXEL_NODE_STRIDE = 2;
+/** 每组共享一个星座节点的采样像素数；六像素约为原先两像素节点数的三分之一。 */
+export const PIXEL_NODE_STRIDE = 6;
 
 const R2_X = 0.7548776662466927;
 const R2_Y = 0.5698402909980532;
@@ -15,7 +16,7 @@ export interface PixelParticle {
   /** 自身在 Slogan 采样网格中的位置。 */
   homeX: number;
   homeY: number;
-  /** 所在星座节点的背景目标与缓慢飘动参数（一对像素共享）。 */
+  /** 所在星座节点的背景目标与缓慢飘动参数（同组像素共享）。 */
   ambientNormX: number;
   ambientNormY: number;
   orbitAmplitudeNorm: number;
@@ -85,7 +86,11 @@ export const rasterizeSloganMask = async (source: string): Promise<PixelMaskResu
   return { mask, count };
 };
 
-/** 每两个采样像素共享一个星座节点；飘动目标用低差异序列铺满全屏并持续缓慢移动。 */
+export const getConstellationNodeCount = (particleCount: number): number => {
+  return Math.ceil(particleCount / PIXEL_NODE_STRIDE);
+};
+
+/** 每组采样像素共享一个星座节点；飘动目标用低差异序列铺满全屏并持续缓慢移动。 */
 export const createPixelParticles = (mask: Uint8Array): PixelParticle[] => {
   const random = createSeededRandom(0x26122026);
   const particles: PixelParticle[] = [];
@@ -98,7 +103,7 @@ export const createPixelParticles = (mask: Uint8Array): PixelParticle[] => {
       }
 
       const particleIndex = particles.length;
-      const pairLeader = particleIndex - (particleIndex % PIXEL_NODE_STRIDE);
+      const groupLeaderIndex = particleIndex - (particleIndex % PIXEL_NODE_STRIDE);
       let leader: PixelParticle | undefined;
 
       if (particleIndex % PIXEL_NODE_STRIDE === 0) {
@@ -124,8 +129,8 @@ export const createPixelParticles = (mask: Uint8Array): PixelParticle[] => {
           driftY: 0,
         };
       } else {
-        // 每对像素共享同一目标、轨道与节点大小，最终合成一个星座点。
-        leader = particles[pairLeader];
+        // 同组像素共享同一目标、轨道与节点大小，最终合成一个星座点。
+        leader = particles[groupLeaderIndex];
       }
 
       if (!leader) {

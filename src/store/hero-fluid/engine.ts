@@ -1,5 +1,11 @@
 import { rgbToCss } from "./palette";
-import { PIXEL_PITCH, SLOGAN_REFERENCE_WIDTH, type PixelParticle } from "./pixels";
+import {
+  PIXEL_NODE_STRIDE,
+  PIXEL_PITCH,
+  SLOGAN_REFERENCE_WIDTH,
+  getConstellationNodeCount,
+  type PixelParticle,
+} from "./pixels";
 import { AdaptivePixelFluid } from "./adaptiveFluid";
 import { ConstellationField, createConstellationConfig } from "./constellations";
 import {
@@ -91,7 +97,7 @@ export const isCanvas2dAvailable = (): boolean => {
 /**
  * 自写 Canvas2D 像素流体引擎。
  * 9,520 个平面像素由 TypeScript 速度场、局部流体记忆和笔划偏转驱动；
- * 每两个像素共用一个星座节点目标，节点持续缓慢飘动；去程先膨胀飞散、后缩小并连成星座。
+ * 每组像素共用一个星座节点目标，节点持续缓慢飘动；去程先膨胀飞散、后缩小并连成星座。
  */
 export class HeroFluidEngine {
   private readonly canvas: HTMLCanvasElement;
@@ -166,7 +172,7 @@ export class HeroFluidEngine {
     this.logoScale = this.logoWidth / SLOGAN_REFERENCE_WIDTH;
     this.palette = options.palette;
     this.particles = options.particles;
-    this.nodeCount = Math.ceil(this.particles.length / 2);
+    this.nodeCount = getConstellationNodeCount(this.particles.length);
     this.tier = options.tier;
     this.onTierChange = options.onTierChange;
     this.resolveOrangeBand = options.resolveOrangeBand;
@@ -449,7 +455,7 @@ export class HeroFluidEngine {
     const wakeDecay = Math.exp(-WAKE_DAMPING * dt);
 
     for (let nodeIndex = 0; nodeIndex < this.nodeCount; nodeIndex += 1) {
-      const particle = particles[nodeIndex * 2]!;
+      const particle = particles[nodeIndex * PIXEL_NODE_STRIDE]!;
 
       const theta = particle.orbitPhase + this.elapsed * particle.orbitOmega;
       const amplitude = (particle.orbitAmplitudeNorm * minDimension) / safeLogoScale;
@@ -495,76 +501,86 @@ export class HeroFluidEngine {
       nodeTargetY[nodeIndex] = baseTargetY + offsetY / safeLogoScale;
     }
 
-    for (let index = 0; index < particles.length; index += 1) {
-      const particle = particles[index]!;
-      const nodeIndex = index >> 1;
-      const leader = particles[nodeIndex * 2]!;
-      const localProgress = clamp01(morph * particle.flightRate);
-      let x = this.flow.x[index]!;
-      let y = this.flow.y[index]!;
-      let sizeCss = restSizeCss;
-      let shape = 0;
+    for (
+      let nodeIndex = 0, groupStart = 0;
+      groupStart < particles.length;
+      nodeIndex += 1, groupStart += PIXEL_NODE_STRIDE
+    ) {
+      const leader = particles[groupStart]!;
+      const groupEnd = Math.min(groupStart + PIXEL_NODE_STRIDE, particles.length);
 
-      if (localProgress >= 1) {
-        // 每两个像素合并成一个节点，第二颗不再重复绘制。
-        if (index % 2 === 1) {
-          continue;
+      for (let index = groupStart; index < groupEnd; index += 1) {
+        const particle = particles[index]!;
+        const isLeader = index === groupStart;
+        const localProgress = clamp01(morph * particle.flightRate);
+        let x = this.flow.x[index]!;
+        let y = this.flow.y[index]!;
+        let sizeCss = restSizeCss;
+        let shape = 0;
+
+        if (localProgress >= 1) {
+          // 同组像素最终合并成一个星座节点，只绘制组长。
+          if (!isLeader) {
+            continue;
+          }
+
+          x = nodeTargetX[nodeIndex]!;
+          y = nodeTargetY[nodeIndex]!;
+          shape = 1;
+          sizeCss = lerp(1.45, 2.55, leader.nodeSizeNorm) * nodeScale;
+        } else if (localProgress > 0) {
+          const travel = 1 - (1 - localProgress) ** 2.25;
+          const controlX =
+            particle.homeX + Math.cos(particle.flightAngle) * particle.flightDistance;
+          const controlY =
+            particle.homeY + Math.sin(particle.flightAngle) * particle.flightDistance;
+          const inverse = 1 - travel;
+          const targetX = nodeTargetX[nodeIndex]!;
+          const targetY = nodeTargetY[nodeIndex]!;
+          x = inverse * inverse * x + 2 * inverse * travel * controlX + travel * travel * targetX;
+          y = inverse * inverse * y + 2 * inverse * travel * controlY + travel * travel * targetY;
+          shape = smoothstep(0.5, 0.98, localProgress);
+          const swell = 1 + 0.36 * Math.sin(Math.PI * clamp01(localProgress / 0.58)) * (1 - shape);
+          const nodeCss = lerp(1.45, 2.55, leader.nodeSizeNorm) * nodeScale;
+          sizeCss = lerp(restSizeCss * swell, nodeCss, shape);
         }
 
-        x = nodeTargetX[nodeIndex]!;
-        y = nodeTargetY[nodeIndex]!;
-        shape = 1;
-        sizeCss = lerp(1.45, 2.55, leader.nodeSizeNorm) * nodeScale;
-      } else if (localProgress > 0) {
-        const travel = 1 - (1 - localProgress) ** 2.25;
-        const controlX = particle.homeX + Math.cos(particle.flightAngle) * particle.flightDistance;
-        const controlY = particle.homeY + Math.sin(particle.flightAngle) * particle.flightDistance;
-        const inverse = 1 - travel;
-        const targetX = nodeTargetX[nodeIndex]!;
-        const targetY = nodeTargetY[nodeIndex]!;
-        x = inverse * inverse * x + 2 * inverse * travel * controlX + travel * travel * targetX;
-        y = inverse * inverse * y + 2 * inverse * travel * controlY + travel * travel * targetY;
-        shape = smoothstep(0.5, 0.98, localProgress);
-        const swell = 1 + 0.36 * Math.sin(Math.PI * clamp01(localProgress / 0.58)) * (1 - shape);
-        const nodeCss = lerp(1.45, 2.55, leader.nodeSizeNorm) * nodeScale;
-        sizeCss = lerp(restSizeCss * swell, nodeCss, shape);
-      }
+        const cssY = this.height / 2 + y * logoScale;
+        const onOrange = band !== null && cssY >= band.top && cssY <= band.bottom;
+        const target = onOrange ? this.palette.starOnOrange : this.palette.star;
+        const radius = Math.max(0.5, sizeCss * density * 0.5);
+        const visibleRadius = shape > 0 && onOrange ? radius * 1.08 : radius;
+        const px = centerX + x * coordinateScale;
+        const py = centerY + y * coordinateScale;
+        const left = Math.max(0, Math.round(px - visibleRadius));
+        const right = Math.min(width, Math.max(left + 1, Math.round(px + visibleRadius)));
+        const top = Math.max(0, Math.round(py - visibleRadius));
+        const bottom = Math.min(height, Math.max(top + 1, Math.round(py + visibleRadius)));
 
-      const cssY = this.height / 2 + y * logoScale;
-      const onOrange = band !== null && cssY >= band.top && cssY <= band.bottom;
-      const target = onOrange ? this.palette.starOnOrange : this.palette.star;
-      const radius = Math.max(0.5, sizeCss * density * 0.5);
-      const visibleRadius = shape > 0 && onOrange ? radius * 1.08 : radius;
-      const px = centerX + x * coordinateScale;
-      const py = centerY + y * coordinateScale;
-      const left = Math.max(0, Math.round(px - visibleRadius));
-      const right = Math.min(width, Math.max(left + 1, Math.round(px + visibleRadius)));
-      const top = Math.max(0, Math.round(py - visibleRadius));
-      const bottom = Math.min(height, Math.max(top + 1, Math.round(py + visibleRadius)));
+        if (left < right && top < bottom) {
+          const color =
+            shape === 0
+              ? restColor
+              : shape === 1
+                ? onOrange
+                  ? onOrangeStarColor
+                  : ambientStarColor
+                : packRgba(
+                    Math.round(lerp(accent.r, target.r, shape)),
+                    Math.round(lerp(accent.g, target.g, shape)),
+                    Math.round(lerp(accent.b, target.b, shape)),
+                    Math.round(lerp(255, AMBIENT_ALPHA, shape)),
+                  );
 
-      if (left < right && top < bottom) {
-        const color =
-          shape === 0
-            ? restColor
-            : shape === 1
-              ? onOrange
-                ? onOrangeStarColor
-                : ambientStarColor
-              : packRgba(
-                  Math.round(lerp(accent.r, target.r, shape)),
-                  Math.round(lerp(accent.g, target.g, shape)),
-                  Math.round(lerp(accent.b, target.b, shape)),
-                  Math.round(lerp(255, AMBIENT_ALPHA, shape)),
-                );
-
-        for (let row = top; row < bottom; row += 1) {
-          words.fill(color, row * width + left, row * width + right);
+          for (let row = top; row < bottom; row += 1) {
+            words.fill(color, row * width + left, row * width + right);
+          }
         }
-      }
 
-      if (index % 2 === 0) {
-        this.linkX[nodeIndex] = x * logoScale;
-        this.linkY[nodeIndex] = y * logoScale;
+        if (isLeader) {
+          this.linkX[nodeIndex] = x * logoScale;
+          this.linkY[nodeIndex] = y * logoScale;
+        }
       }
     }
 

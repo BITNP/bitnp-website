@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { buildHeroPalette } from "@/store/hero-fluid/palette";
 import {
+  PIXEL_NODE_STRIDE,
   PIXEL_MASK_HEIGHT,
   PIXEL_MASK_WIDTH,
   createPixelParticles,
   createPixelPosterDataUrl,
   createPixelPosterSvg,
+  getConstellationNodeCount,
 } from "@/store/hero-fluid/pixels";
 
 const makeMask = (indices: number[]): Uint8Array => {
@@ -14,19 +16,28 @@ const makeMask = (indices: number[]): Uint8Array => {
   return mask;
 };
 
-describe("像素采样与成对星座节点", () => {
-  it("每两个像素共享一个目标、轨道与节点大小，但各自拥有不同的飞行弧线", () => {
-    const mask = makeMask([0, 1, 2, 3, 300, 301]);
+describe("像素采样与分组星座节点", () => {
+  it("每六个像素共享一个目标、轨道与节点大小，但各自拥有不同的飞行弧线", () => {
+    const mask = makeMask([0, 1, 2, 3, 4, 5, 300]);
     const particles = createPixelParticles(mask);
-    expect(particles.length).toBe(6);
-    expect(particles[0]!.ambientNormX).toBe(particles[1]!.ambientNormX);
-    expect(particles[0]!.ambientNormY).toBe(particles[1]!.ambientNormY);
-    expect(particles[0]!.orbitOmega).toBe(particles[1]!.orbitOmega);
-    expect(particles[0]!.nodeSizeNorm).toBe(particles[1]!.nodeSizeNorm);
+    expect(PIXEL_NODE_STRIDE).toBe(6);
+    expect(particles.length).toBe(7);
+
+    for (let index = 1; index < PIXEL_NODE_STRIDE; index += 1) {
+      expect(particles[index]!.ambientNormX).toBe(particles[0]!.ambientNormX);
+      expect(particles[index]!.ambientNormY).toBe(particles[0]!.ambientNormY);
+      expect(particles[index]!.orbitOmega).toBe(particles[0]!.orbitOmega);
+      expect(particles[index]!.nodeSizeNorm).toBe(particles[0]!.nodeSizeNorm);
+      expect(particles[index]!.flightAngle).not.toBe(particles[0]!.flightAngle);
+    }
+
     expect(particles[0]!.orbitAmplitudeNorm).toBeGreaterThan(0.015);
-    expect(particles[4]!.ambientNormX).not.toBe(particles[0]!.ambientNormX);
-    expect(particles[0]!.flightAngle).not.toBe(particles[1]!.flightAngle);
+    expect(particles[6]!.ambientNormX).not.toBe(particles[0]!.ambientNormX);
     expect(createPixelParticles(mask)[0]).toEqual(particles[0]);
+  });
+
+  it("9520 个像素生成约原先配对节点数的三分之一", () => {
+    expect(getConstellationNodeCount(9520)).toBe(Math.ceil(4760 / 3));
   });
 
   it("静态海报是由同一份 SVG 采样掩码生成的橙色像素 SVG", () => {
