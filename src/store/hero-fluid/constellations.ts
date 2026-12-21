@@ -1,6 +1,6 @@
 import { clamp, createSeededRandom, smoothstep } from "./types";
 
-export type LinkPhase = "in" | "hold" | "out";
+export type LinkPhase = "hold" | "out";
 
 export interface ConstellationConfig {
   linkDistance: number;
@@ -24,7 +24,6 @@ interface ConstellationLink {
   b: number;
   phase: LinkPhase;
   age: number;
-  phaseDuration: number;
   opacity: number;
   baseOpacity: number;
   holdDuration: number;
@@ -43,7 +42,7 @@ export const createConstellationConfig = (
   const shortSide = Math.min(viewportWidth, viewportHeight);
 
   return {
-    linkDistance: clamp(shortSide * 0.125, 72, 118),
+    linkDistance: clamp(shortSide * 0.125, 72, 96),
     maxDegree: lowQuality ? 3 : 4,
     maxEdges: Math.max(
       48,
@@ -62,7 +61,7 @@ export const getLinkGlobalVisibility = (morph: number): number => {
 
 /**
  * 粒子保持各自的流体/锚点运动，这里用空间哈希维护连接距离内的邻居网状连线。
- * 每条边受度数与边数上限约束，并有独立的淡入淡出寿命。
+ * 每条边受度数与边数上限约束，生成即完整显示，仅在断开时淡出。
  */
 export class ConstellationField {
   private readonly random: () => number;
@@ -126,8 +125,7 @@ export class ConstellationField {
 
     link.phase = "out";
     link.age = 0;
-    link.phaseDuration = 0.26 + this.random() * 0.18;
-    link.outDuration = link.phaseDuration;
+    link.outDuration = 0.26 + this.random() * 0.18;
   }
 
   update(
@@ -153,21 +151,14 @@ export class ConstellationField {
       const distance = Math.hypot(bx - ax, by - ay);
       const insideBand = distance <= maxBreak;
 
-      if ((link.phase === "in" || link.phase === "hold") && (!insideBand || !allowCreation)) {
+      if (link.phase === "hold" && (!insideBand || !allowCreation)) {
         this.beginFadeOut(link);
       }
 
       // 与 vue-particles 的 line_linked 一致：距离越近，连线越清晰。
       const bandFade = clamp(1 - distance / config.linkDistance, 0, 1);
 
-      if (link.phase === "in") {
-        link.opacity = link.baseOpacity * smoothstep(0, link.phaseDuration, link.age) * bandFade;
-
-        if (link.age >= link.phaseDuration) {
-          link.phase = "hold";
-          link.age = 0;
-        }
-      } else if (link.phase === "hold") {
+      if (link.phase === "hold") {
         link.opacity = link.baseOpacity * bandFade;
 
         if (link.age >= link.holdDuration) {
@@ -177,7 +168,7 @@ export class ConstellationField {
         link.opacity =
           link.baseOpacity * (1 - smoothstep(0, link.outDuration, link.age)) * bandFade;
 
-        if (link.age >= link.phaseDuration) {
+        if (link.age >= link.outDuration) {
           this.links.delete(key);
           this.degree[link.a] = Math.max(0, (this.degree[link.a] ?? 0) - 1);
           this.degree[link.b] = Math.max(0, (this.degree[link.b] ?? 0) - 1);
@@ -311,17 +302,21 @@ export class ConstellationField {
         continue;
       }
 
-      const phaseDuration = 0.34 + this.random() * 0.36;
+      const distance = Math.hypot(
+        (positionsX[second] ?? 0) - (positionsX[first] ?? 0),
+        (positionsY[second] ?? 0) - (positionsY[first] ?? 0),
+      );
+      const baseOpacity = 0.58;
+      const outDuration = 0.26 + this.random() * 0.18;
       const link: ConstellationLink = {
         a: first,
         b: second,
-        phase: "in",
+        phase: "hold",
         age: 0,
-        phaseDuration,
-        opacity: 0,
-        baseOpacity: 0.58,
+        opacity: baseOpacity * clamp(1 - distance / config.linkDistance, 0, 1),
+        baseOpacity,
         holdDuration: 1.4 + this.random() * 2.3,
-        outDuration: 0.42 + this.random() * 0.38,
+        outDuration,
       };
       this.links.set(key, link);
       this.degree[first] = (this.degree[first] ?? 0) + 1;

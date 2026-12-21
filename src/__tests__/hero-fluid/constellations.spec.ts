@@ -111,6 +111,18 @@ describe("星座邻居网状连线", () => {
     expect(gathering.activeCount).toBe(0);
   });
 
+  it("新连线直接以完整透明度进入保持态，不播放入场淡入", () => {
+    const nearX = new Float64Array([-10, 10]);
+    const nearY = new Float64Array([0, 0]);
+    const field = new ConstellationField(2, 500, 400, makeConfig(), 11);
+    field.update(nearX, nearY, 0.05, 1, true);
+    const links = field.snapshot();
+
+    expect(links).toHaveLength(1);
+    expect(links[0]!.phase).toBe("hold");
+    expect(links[0]!.opacity).toBeGreaterThan(0.4);
+  });
+
   it("回程关闭新连线后先淡出再移除，字形凝实时不残留连接", () => {
     const positions = makeGrid(5, 4, 25);
     const config = makeConfig({ maxEdges: 40 });
