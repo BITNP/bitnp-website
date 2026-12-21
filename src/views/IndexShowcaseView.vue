@@ -197,16 +197,32 @@ const showcaseContent: ShowcaseContent = {
 <style scoped>
 .showcase-section {
   position: relative;
-  z-index: 1;
 
   padding: 3rem 24px;
+}
+
+/* 区块底色、星座画布、正文卡片依次叠放，过渡时底色与正文一起平移。 */
+.showcase-section::before {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+
   background: rgba(var(--bg-rgb), 0.8);
+  transform: translate3d(0, var(--page-shift, 0px), 0);
+
+  content: "";
+  pointer-events: none;
 }
 
 .showcase-container {
+  position: relative;
+  z-index: 3;
+
   margin: 0 auto;
   max-width: 1024px;
   box-sizing: border-box;
+
+  transform: translate3d(0, var(--page-shift, 0px), 0);
 }
 
 .showcase-header {

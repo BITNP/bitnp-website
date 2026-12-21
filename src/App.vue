@@ -39,6 +39,10 @@ body {
   --hero-glow: 0;
   --ring: rgba(var(--bg-rgb), 0.95);
 
+  --hero-star: rgb(188, 92, 42);
+  --hero-constellation-line: rgb(143, 73, 38);
+  --hero-star-on-orange: rgb(255, 243, 222);
+
   --surface: rgba(var(--white-rgb), 0.88);
   --surface-accent: rgba(var(--accent-rgb), 0.1);
 }

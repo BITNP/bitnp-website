@@ -55,6 +55,7 @@ interface PulseDurations {
 
 const props = withDefaults(
   defineProps<{
+    active?: boolean;
     darkDownDuration?: number;
     lightUpDuration?: number;
     matrixSpeed?: number;
@@ -62,6 +63,7 @@ const props = withDefaults(
     spreadSpeed?: number;
   }>(),
   {
+    active: true,
     darkDownDuration: 0.62,
     lightUpDuration: 0.24,
     matrixSpeed: 1,
@@ -95,6 +97,7 @@ let reducedMotionQuery: MediaQueryList | null = null;
 let themeObserver: MutationObserver | null = null;
 
 let supportsReducedMotion = false;
+let isActive = true;
 let isInViewport = true;
 let pageVisible = true;
 let previousTimestamp = 0;
@@ -650,7 +653,7 @@ const stepMatrix = (deltaSeconds: number): void => {
 
 const shouldAnimate = (): boolean => {
   const speed = getSpeed();
-  return !supportsReducedMotion && pageVisible && isInViewport && speed > 0;
+  return isActive && !supportsReducedMotion && pageVisible && isInViewport && speed > 0;
 };
 
 const animationLoop = (timestamp: number): void => {
@@ -715,6 +718,7 @@ onMounted(() => {
   }
 
   rebuildModel();
+  isActive = props.active;
   drawFrame();
 
   reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -770,6 +774,20 @@ watch(
     if (getSpeed() <= 0) {
       stopAnimation();
       drawFrame();
+      return;
+    }
+
+    scheduleAnimation();
+  },
+);
+
+watch(
+  () => props.active,
+  (active: boolean) => {
+    isActive = active;
+
+    if (!isActive) {
+      stopAnimation();
       return;
     }
 

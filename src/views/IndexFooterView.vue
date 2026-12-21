@@ -65,12 +65,21 @@ const joinUs: FooterJoin = indexPageFooterContent.join;
 <style scoped>
 .index-footer {
   position: relative;
-  z-index: 1;
 
   padding: 3rem 24px;
+}
+
+.index-footer::before {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
 
   border-top: 1px solid rgba(var(--white-rgb), 0.38);
   background: rgba(var(--white-rgb), 0.08);
+  transform: translate3d(0, var(--page-shift, 0px), 0);
+
+  content: "";
+  pointer-events: none;
 }
 
 .footer-container {
@@ -78,9 +87,14 @@ const joinUs: FooterJoin = indexPageFooterContent.join;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 16px;
 
+  position: relative;
+  z-index: 3;
+
   margin: 0 auto;
   max-width: 1024px;
   box-sizing: border-box;
+
+  transform: translate3d(0, var(--page-shift, 0px), 0);
 }
 
 .card {

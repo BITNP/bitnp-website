@@ -479,16 +479,31 @@ onBeforeUnmount(() => {
 <style scoped>
 .news-section {
   position: relative;
-  z-index: 1;
 
   padding: 3rem 24px;
+}
+
+.news-section::before {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+
   background: rgba(var(--bg-rgb), 0.74);
+  transform: translate3d(0, var(--page-shift, 0px), 0);
+
+  content: "";
+  pointer-events: none;
 }
 
 .news-container {
+  position: relative;
+  z-index: 3;
+
   margin: 0 auto;
   max-width: 1024px;
   box-sizing: border-box;
+
+  transform: translate3d(0, var(--page-shift, 0px), 0);
 }
 
 .news-header {
