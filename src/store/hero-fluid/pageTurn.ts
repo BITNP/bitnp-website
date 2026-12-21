@@ -37,10 +37,65 @@ export const easePageSlide = (progress: number): number => {
   return p * (1 - PAGE_EASE_OUT_WEIGHT) + easedOut * PAGE_EASE_OUT_WEIGHT;
 };
 
-/** 炸开从最快起步并持续减速，在 HERO_DISSOLVE_END 处平滑收尾。 */
-export const easeExplode = (progress: number): number => {
-  const remaining = 1 - clamp01(progress / HERO_DISSOLVE_END);
-  return 1 - remaining * Math.sqrt(remaining);
+const BEZIER_TABLE_SIZE = 1024;
+
+export type CubicBezierEasing = (progress: number) => number;
+
+/** 采样 CSS cubic-bezier 曲线，预计算查找表以适配逐粒子高频调用。 */
+export const createCubicBezierEasing = (
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+): CubicBezierEasing => {
+  const cx = 3 * x1;
+  const bx = 3 * (x2 - x1) - cx;
+  const ax = 1 - cx - bx;
+  const cy = 3 * y1;
+  const by = 3 * (y2 - y1) - cy;
+  const ay = 1 - cy - by;
+  const sampleX = (t: number): number => ((ax * t + bx) * t + cx) * t;
+  const sampleY = (t: number): number => ((ay * t + by) * t + cy) * t;
+  const samples = new Float32Array(BEZIER_TABLE_SIZE + 1);
+
+  for (let index = 0; index <= BEZIER_TABLE_SIZE; index += 1) {
+    const targetX = index / BEZIER_TABLE_SIZE;
+    let low = 0;
+    let high = 1;
+
+    for (let iteration = 0; iteration < 20; iteration += 1) {
+      const middle = (low + high) * 0.5;
+
+      if (sampleX(middle) < targetX) {
+        low = middle;
+      } else {
+        high = middle;
+      }
+    }
+
+    samples[index] = sampleY((low + high) * 0.5);
+  }
+
+  return (progress: number): number => {
+    const p = clamp01(progress);
+
+    if (p <= 0 || p >= 1) {
+      return p;
+    }
+
+    const scaled = p * BEZIER_TABLE_SIZE;
+    const index = Math.floor(scaled);
+    const nextIndex = Math.min(BEZIER_TABLE_SIZE, index + 1);
+    const fraction = scaled - index;
+    return samples[index]! + (samples[nextIndex]! - samples[index]!) * fraction;
+  };
+};
+
+/** 粒子炸开沿路径的位移曲线，对应 CSS cubic-bezier(0.4, 0, 0.2, 1)。 */
+export const easeExplode = createCubicBezierEasing(0.4, 0, 0.2, 1);
+
+const getDissolveProgress = (progress: number): number => {
+  return clamp01(progress / HERO_DISSOLVE_END);
 };
 
 export const getPageTurnVisualState = (
@@ -77,7 +132,7 @@ export class MorphTimeline {
 
   constructor(initialProgress = 0) {
     const p = clamp01(initialProgress);
-    this.current = p >= 1 ? 1 : p <= 0 ? 0 : easeExplode(p);
+    this.current = p >= 1 ? 1 : p <= 0 ? 0 : getDissolveProgress(p);
     this.lastDirection = 1;
   }
 
@@ -87,7 +142,7 @@ export class MorphTimeline {
 
   reset(progress = 0): void {
     const p = clamp01(progress);
-    this.current = p >= 1 ? 1 : p <= 0 ? 0 : easeExplode(p);
+    this.current = p >= 1 ? 1 : p <= 0 ? 0 : getDissolveProgress(p);
     this.lastDirection = 1;
   }
 
@@ -108,7 +163,7 @@ export class MorphTimeline {
       return smoothstep(HERO_GATHER_START, 1, p);
     }
 
-    return easeExplode(p);
+    return getDissolveProgress(p);
   }
 
   update(progress: number, dt: number, direction: TurnDirection): number {

@@ -51,26 +51,28 @@ describe("非线性翻页视觉状态", () => {
 });
 
 describe("MorphTimeline 炸开与凝实", () => {
-  it("去程以最快速度起爆，抬升速度随进度单调衰减", () => {
+  it("粒子炸开位移遵循 cubic-bezier(0.4, 0, 0.2, 1)", () => {
     expect(easeExplode(0)).toBe(0);
-    expect(easeExplode(HERO_DISSOLVE_END)).toBe(1);
-    expect(easeExplode(HERO_DISSOLVE_END * 0.1)).toBeGreaterThan(0.1);
+    expect(easeExplode(1)).toBe(1);
+    expect(easeExplode(0.1)).toBeCloseTo(0.02586, 3);
+    expect(easeExplode(0.25)).toBeCloseTo(0.23659, 3);
+    expect(easeExplode(0.5)).toBeCloseTo(0.77556, 3);
+    expect(easeExplode(0.75)).toBeCloseTo(0.95937, 3);
 
-    const timeline = new MorphTimeline(0);
-    const step = HERO_DISSOLVE_END / 24;
-    let previousTarget = 0;
-    let previousDelta = Number.POSITIVE_INFINITY;
+    let previous = 0;
 
-    for (let index = 1; index <= 24; index += 1) {
-      const target = timeline.getTarget(index * step, 1);
-      const delta = target - previousTarget;
-      expect(delta).toBeGreaterThanOrEqual(0);
-      expect(delta).toBeLessThanOrEqual(previousDelta + 1e-12);
-      previousTarget = target;
-      previousDelta = delta;
+    for (let step = 1; step <= 100; step += 1) {
+      const value = easeExplode(step / 100);
+      expect(value).toBeGreaterThanOrEqual(previous);
+      previous = value;
     }
 
-    expect(previousDelta).toBeLessThan(easeExplode(step));
+    expect(easeExplode(0.5) - easeExplode(0.4)).toBeGreaterThan(easeExplode(0.1) - easeExplode(0));
+    expect(easeExplode(1) - easeExplode(0.9)).toBeLessThan(easeExplode(0.5) - easeExplode(0.4));
+
+    const timeline = new MorphTimeline(0);
+    expect(timeline.getTarget(HERO_DISSOLVE_END * 0.25, 1)).toBeCloseTo(0.25, 6);
+    expect(timeline.getTarget(HERO_DISSOLVE_END * 0.5, 1)).toBeCloseTo(0.5, 6);
   });
 
   it("去程在 HERO_DISSOLVE_END 前基本散开并最终到达 1", () => {

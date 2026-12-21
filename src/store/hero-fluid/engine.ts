@@ -11,6 +11,7 @@ import { ConstellationField, createConstellationConfig } from "./constellations"
 import {
   HERO_DISSOLVE_END,
   MorphTimeline,
+  easeExplode,
   isAmbientPointerPhase,
   isHeroPointerPhase,
   type TurnDirection,
@@ -529,7 +530,7 @@ export class HeroFluidEngine {
           shape = 1;
           sizeCss = lerp(1.45, 2.55, leader.nodeSizeNorm) * nodeScale;
         } else if (localProgress > 0) {
-          const travel = 1 - (1 - localProgress) ** 2.25;
+          const travel = easeExplode(localProgress);
           const controlX =
             particle.homeX + Math.cos(particle.flightAngle) * particle.flightDistance;
           const controlY =
