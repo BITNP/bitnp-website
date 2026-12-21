@@ -5,8 +5,8 @@ export const PIXEL_MASK_WIDTH = 280;
 export const PIXEL_MASK_HEIGHT = 138;
 export const PIXEL_PITCH = 4;
 export const SLOGAN_REFERENCE_WIDTH = 1120;
-/** 每组共享一个星座节点的采样像素数；六像素约为原先两像素节点数的三分之一。 */
-export const PIXEL_NODE_STRIDE = 6;
+/** 每组共享一个星座节点的采样像素数；十二像素在当前节点量级上再减半。 */
+export const PIXEL_NODE_STRIDE = 12;
 
 const R2_X = 0.7548776662466927;
 const R2_Y = 0.5698402909980532;

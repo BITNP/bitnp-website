@@ -80,6 +80,7 @@ const MAX_WAKE_OFFSET = 46;
 const LINK_BUCKETS = 8;
 const POINTER_GRAB_DISTANCE = 140;
 const POINTER_GRAB_MAX_OPACITY = 0.62;
+const POINTER_GRAB_MAX_LINKS = 10;
 
 const packRgba = (red: number, green: number, blue: number, alpha: number): number => {
   return (((alpha & 255) << 24) | ((blue & 255) << 16) | ((green & 255) << 8) | (red & 255)) >>> 0;
@@ -119,6 +120,8 @@ export class HeroFluidEngine {
   private readonly wakeVelocityY: Float64Array;
   private readonly linkX: Float64Array;
   private readonly linkY: Float64Array;
+  private readonly pointerLinkIndices = new Int32Array(POINTER_GRAB_MAX_LINKS);
+  private readonly pointerLinkDistances = new Float64Array(POINTER_GRAB_MAX_LINKS);
   private readonly linkBuckets: number[][][] = Array.from({ length: 2 }, () =>
     Array.from({ length: LINK_BUCKETS }, () => []),
   );
@@ -606,7 +609,7 @@ export class HeroFluidEngine {
     }
   }
 
-  /** 仿 vue-particles 的 hover grab：鼠标附近节点向指针连线，距离越近越清晰。 */
+  /** 仿 vue-particles 的 hover grab：只保留最近的若干节点向指针连线，距离越近越清晰。 */
   private drawPointerLinks(band: BackdropBand | null): void {
     const pointer = this.ambientPointer;
     const maxDistanceSquared = POINTER_GRAB_DISTANCE * POINTER_GRAB_DISTANCE;
@@ -616,30 +619,65 @@ export class HeroFluidEngine {
     const pointerX = pixelCenterX + pointer.x * this.density;
     const pointerY = pixelCenterY + pointer.y * this.density;
     const lineColors = [this.palette.constellationLine, this.palette.constellationLineOnOrange];
-
-    context.save();
-    context.lineCap = "round";
-    context.lineJoin = "round";
-    context.lineWidth = Math.max(1, this.density * 1.15);
+    const selectedNodes = this.pointerLinkIndices;
+    const selectedDistances = this.pointerLinkDistances;
+    let selectedCount = 0;
 
     for (let nodeIndex = 0; nodeIndex < this.nodeCount; nodeIndex += 1) {
-      const linkX = this.linkX[nodeIndex]!;
-      const linkY = this.linkY[nodeIndex]!;
-      const deltaX = linkX - pointer.x;
-      const deltaY = linkY - pointer.y;
+      const deltaX = this.linkX[nodeIndex]! - pointer.x;
+      const deltaY = this.linkY[nodeIndex]! - pointer.y;
       const distanceSquared = deltaX * deltaX + deltaY * deltaY;
 
       if (distanceSquared >= maxDistanceSquared) {
         continue;
       }
 
-      const distance = Math.sqrt(distanceSquared);
+      if (selectedCount < POINTER_GRAB_MAX_LINKS) {
+        let insertAt = selectedCount;
+
+        while (insertAt > 0 && selectedDistances[insertAt - 1]! > distanceSquared) {
+          selectedNodes[insertAt] = selectedNodes[insertAt - 1]!;
+          selectedDistances[insertAt] = selectedDistances[insertAt - 1]!;
+          insertAt -= 1;
+        }
+
+        selectedNodes[insertAt] = nodeIndex;
+        selectedDistances[insertAt] = distanceSquared;
+        selectedCount += 1;
+      } else if (distanceSquared < selectedDistances[POINTER_GRAB_MAX_LINKS - 1]!) {
+        let insertAt = POINTER_GRAB_MAX_LINKS - 1;
+
+        while (insertAt > 0 && selectedDistances[insertAt - 1]! > distanceSquared) {
+          selectedNodes[insertAt] = selectedNodes[insertAt - 1]!;
+          selectedDistances[insertAt] = selectedDistances[insertAt - 1]!;
+          insertAt -= 1;
+        }
+
+        selectedNodes[insertAt] = nodeIndex;
+        selectedDistances[insertAt] = distanceSquared;
+      }
+    }
+
+    if (selectedCount === 0) {
+      return;
+    }
+
+    context.save();
+    context.lineCap = "round";
+    context.lineJoin = "round";
+    context.lineWidth = Math.max(1, this.density * 1.15);
+
+    for (let selectedIndex = 0; selectedIndex < selectedCount; selectedIndex += 1) {
+      const nodeIndex = selectedNodes[selectedIndex]!;
+      const distance = Math.sqrt(selectedDistances[selectedIndex]!);
       const alpha = POINTER_GRAB_MAX_OPACITY * (1 - distance / POINTER_GRAB_DISTANCE);
 
       if (alpha <= 0.003) {
         continue;
       }
 
+      const linkX = this.linkX[nodeIndex]!;
+      const linkY = this.linkY[nodeIndex]!;
       const cssY = this.height / 2 + linkY;
       const onOrange = band !== null && cssY >= band.top && cssY <= band.bottom;
       context.globalAlpha = alpha;

@@ -62,8 +62,8 @@ const createContext = () => {
   return { context, drawCalls };
 };
 
-const createTestEngine = () => {
-  const particles = createPixelParticles(makeMask(620));
+const createTestEngine = (particleCount = 620) => {
+  const particles = createPixelParticles(makeMask(particleCount));
   const { context, drawCalls } = createContext();
   const canvas = document.createElement("canvas");
   Object.defineProperty(canvas, "getContext", { value: () => context });
@@ -85,7 +85,7 @@ const createTestEngine = () => {
 };
 
 describe("HeroFluidEngine 分组星座", () => {
-  it("按六像素一组创建节点并在炸开过程中正常渲染", () => {
+  it("按分组创建节点并在炸开过程中正常渲染", () => {
     const { engine, drawCalls } = createTestEngine();
 
     expect(engine.getDebugSnapshot()).toMatchObject({
@@ -93,7 +93,7 @@ describe("HeroFluidEngine 分组星座", () => {
       nodes: Math.ceil(620 / PIXEL_NODE_STRIDE),
       solver: "TS",
     });
-    expect(engine.getDebugSnapshot().nodes).toBe(Math.ceil(Math.ceil(620 / 2) / 3));
+    expect(engine.getDebugSnapshot().nodes).toBe(Math.ceil(Math.ceil(620 / 2) / 6));
 
     engine.setPageProgress(0.3);
     engine.update(1 / 60);
@@ -102,7 +102,7 @@ describe("HeroFluidEngine 分组星座", () => {
   });
 
   it("环境态下鼠标悬停向附近节点连线，移出后立即清除", () => {
-    const { engine, drawCalls } = createTestEngine();
+    const { engine, drawCalls } = createTestEngine(6200);
     const clientX = 500;
     const clientY = 400;
     const density = Math.min(
@@ -124,6 +124,7 @@ describe("HeroFluidEngine 分组星座", () => {
     engine.update(1 / 60);
     const hoverLinkCount = countPointerLinks();
     expect(hoverLinkCount).toBeGreaterThan(0);
+    expect(hoverLinkCount).toBe(10);
 
     engine.clearPointer();
     engine.update(1 / 60);
