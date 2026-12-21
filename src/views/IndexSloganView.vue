@@ -54,6 +54,8 @@ let resizeTimer: number | null = null;
 let lastViewportWidth = 1;
 let lastViewportHeight = 1;
 let currentPageProgress = 0;
+let bandCacheKey = "";
+let bandCache: BackdropBand | null = null;
 
 const getViewportSize = (): ViewportSize => ({
   width: Math.max(1, document.documentElement.clientWidth || window.innerWidth),
@@ -119,9 +121,18 @@ const teardownEngine = (): void => {
 };
 
 const resolveOrangeBand = (): BackdropBand | null => {
+  const scrollY = Math.max(0, window.scrollY || window.pageYOffset || 0);
+  const cacheKey = `${currentPageProgress}|${scrollY}|${lastViewportWidth}x${lastViewportHeight}`;
+
+  if (cacheKey === bandCacheKey) {
+    return bandCache;
+  }
+
   const section = document.querySelector<HTMLElement>(".view-shell");
 
   if (!section) {
+    bandCacheKey = cacheKey;
+    bandCache = null;
     return null;
   }
 
@@ -131,10 +142,14 @@ const resolveOrangeBand = (): BackdropBand | null => {
   const bottom = rect.bottom + shift;
 
   if (bottom <= 0 || top >= window.innerHeight || bottom <= top) {
+    bandCacheKey = cacheKey;
+    bandCache = null;
     return null;
   }
 
-  return { top, bottom };
+  bandCacheKey = cacheKey;
+  bandCache = { top, bottom };
+  return bandCache;
 };
 
 const setupEngine = (): void => {

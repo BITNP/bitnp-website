@@ -7,10 +7,10 @@ export const HERO_GATHER_START = 0.12;
 export const MATRIX_FADE_END = 0.42;
 export const SNAP_OMEGA = 7.2;
 export const SNAP_SETTLE_TIME = 0.9;
-export const SNAP_COMMIT_VELOCITY = 0.45;
+export const SNAP_COMMIT_VELOCITY = 0.6;
 export const HERO_POINTER_EPSILON = 0.0005;
 /** 保留少量线性项，让翻页起势和回程两端都没有迟滞死区。 */
-export const PAGE_EASE_OUT_WEIGHT = 0.45;
+export const PAGE_EASE_OUT_WEIGHT = 0.6;
 
 export type TurnDirection = -1 | 0 | 1;
 export type SnapTarget = 0 | 1;

@@ -268,6 +268,7 @@ const resolveMatrixColors = (): MatrixColors => {
 
 const refreshModelColors = (runtimeModel: MatrixModel): void => {
   runtimeModel.colors = resolveMatrixColors();
+  redrawBaseGrid(runtimeModel);
 };
 
 const drawBaseGlyph = (runtimeModel: MatrixModel, cellIndex: number): void => {
@@ -469,7 +470,6 @@ const drawFrame = (): void => {
   const durations = getPulseDurations(state.config, speed);
   const { activeCells, baseCanvas, cellSizePx, colors, columns, fontSizePx, glyphs, phase } = state;
 
-  redrawBaseGrid(state);
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.drawImage(baseCanvas, 0, 0);
 
@@ -479,6 +479,7 @@ const drawFrame = (): void => {
 
   ctx.font = `${fontSizePx}px "JetBrains Mono", "Fira Mono", "SFMono-Regular", monospace`;
   ctx.textBaseline = "top";
+  ctx.fillStyle = `rgba(${colors.litRgb[0]}, ${colors.litRgb[1]}, ${colors.litRgb[2]}, 0.92)`;
 
   for (let index = 0; index < activeCells.length; index += 1) {
     const cellIndex = activeCells[index] ?? 0;
@@ -492,7 +493,6 @@ const drawFrame = (): void => {
     const row = Math.floor(cellIndex / columns);
     const glyph = glyphs[cellIndex] ?? "#";
 
-    ctx.fillStyle = `rgba(${colors.litRgb[0]}, ${colors.litRgb[1]}, ${colors.litRgb[2]}, 0.92)`;
     ctx.fillText(glyph, column * cellSizePx, row * cellSizePx);
   }
 
@@ -562,6 +562,7 @@ const stepMatrix = (deltaSeconds: number): void => {
 
     if (randomUnit(state) < litHideChance) {
       glyphVisible[cellIndex] = false;
+      drawBaseGlyph(state, cellIndex);
       cellState[cellIndex] = INACTIVE;
       phase[cellIndex] = 0;
       emitted[cellIndex] = 0;
@@ -615,6 +616,7 @@ const stepMatrix = (deltaSeconds: number): void => {
     }
 
     glyphVisible[cellIndex] = false;
+    drawBaseGlyph(state, cellIndex);
   }
 
   state.spreadCarry += deltaSeconds;

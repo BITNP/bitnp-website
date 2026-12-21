@@ -28,6 +28,7 @@ const makeMask = (pixelCount: number): Uint8Array => {
 const createContext = () => {
   const drawCalls = {
     putImageData: 0,
+    clearRect: 0,
     stroke: 0,
     arc: 0,
     fill: 0,
@@ -44,6 +45,9 @@ const createContext = () => {
     }),
     putImageData: (): void => {
       drawCalls.putImageData += 1;
+    },
+    clearRect: (): void => {
+      drawCalls.clearRect += 1;
     },
     save: (): void => {},
     restore: (): void => {},
@@ -127,7 +131,8 @@ describe("HeroFluidEngine 分组星座", () => {
     engine.update(1 / 60);
     const nodeCount = engine.getDebugSnapshot().nodes;
     expect(drawCalls.arc - arcBefore).toBe(nodeCount);
-    expect(drawCalls.fill - fillBefore).toBe(nodeCount);
+    expect(drawCalls.fill - fillBefore).toBeGreaterThanOrEqual(1);
+    expect(drawCalls.fill - fillBefore).toBeLessThanOrEqual(2);
     engine.dispose();
   });
 

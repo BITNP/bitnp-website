@@ -9,11 +9,6 @@ export interface AdaptivePoint {
   driftY: number;
 }
 
-interface Box {
-  x: number;
-  y: number;
-  s: number;
-}
 interface Stroke {
   x: number;
   y: number;
@@ -34,6 +29,17 @@ const R = 9;
 const S = 16;
 const NT = C * R;
 const F = 2 * N;
+/** 四叉树单元按结构数组存储，热点遍历只读写紧凑整数数组。 */
+interface BoxArray {
+  x: Int16Array;
+  y: Int16Array;
+  s: Int16Array;
+}
+const createBoxArray = (): BoxArray => ({
+  x: new Int16Array(N),
+  y: new Int16Array(N),
+  s: new Int16Array(N),
+});
 const clampNum = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v));
 const smooth = (v: number): number => {
   const t = clampNum(v, 0, 1);
@@ -63,9 +69,9 @@ export class AdaptivePixelFluid {
   private m = 0;
   private saved = 0;
   private now = 0;
-  private readonly cells: Box[] = Array.from({ length: N }, () => ({ x: 0, y: 0, s: 0 }));
-  private readonly plan0: Box[] = Array.from({ length: N }, () => ({ x: 0, y: 0, s: 0 }));
-  private readonly plan1: Box[] = Array.from({ length: N }, () => ({ x: 0, y: 0, s: 0 }));
+  private readonly cells = createBoxArray();
+  private readonly plan0 = createBoxArray();
+  private readonly plan1 = createBoxArray();
   private readonly ownersA = new Int32Array(N);
   private readonly ownersB = new Int32Array(N);
   private owner: Int32Array = this.ownersA;
@@ -105,6 +111,10 @@ export class AdaptivePixelFluid {
   private pending: Stroke[] = [];
   private nextAdapt = 0;
   private speed = 0;
+  private activeMinX = 0;
+  private activeMaxX = -1;
+  private activeMinY = 0;
+  private activeMaxY = -1;
 
   constructor(points: readonly AdaptivePoint[]) {
     this.points = points;
@@ -265,7 +275,7 @@ export class AdaptivePixelFluid {
     if (near < 163) return 4;
     const id = this.owner[x + s / 2 + (y + s / 2) * W] ?? -1;
     const step = s >= 4 ? s / 4 : 1;
-    const keep = id >= 0 && this.cells[id]!.s < s ? 0.72 : 1;
+    const keep = id >= 0 && this.cells.s[id]! < s ? 0.72 : 1;
     let detail = 0;
     let speed = 0;
     for (let j = y; j < y + s; j += step)
@@ -293,10 +303,9 @@ export class AdaptivePixelFluid {
       for (let b = 0; b < 4; b += 1)
         pos = this.divide(x + (b % 2) * h, y + ((b / 2) | 0) * h, h, pos, st, count);
     } else {
-      const box = this.plan0[pos]!;
-      box.x = x;
-      box.y = y;
-      box.s = s;
+      this.plan0.x[pos] = x;
+      this.plan0.y[pos] = y;
+      this.plan0.s[pos] = s;
       pos += 1;
     }
     return pos;
@@ -305,15 +314,19 @@ export class AdaptivePixelFluid {
   private at(map: Int32Array, x: number, y: number): number {
     return x >= 0 && x < W && y >= 0 && y < H ? (map[y * W + x] ?? -1) : -1;
   }
-  private finer(B: readonly Box[], id: number, s: number): boolean {
-    return id >= 0 && B[id]!.s * 2 < s;
+  private finer(B: BoxArray, id: number, s: number): boolean {
+    return id >= 0 && B.s[id]! * 2 < s;
   }
-  private stamp(map: Int32Array, B: readonly Box[], size: number): void {
+  private stamp(map: Int32Array, B: BoxArray, size: number): void {
     map.fill(-1);
+    const boxX = B.x;
+    const boxY = B.y;
+    const boxS = B.s;
     for (let i = 0; i < size; i += 1) {
-      const b = B[i]!;
-      for (let j = b.y; j < b.y + b.s; j += 1)
-        for (let a = b.x; a < b.x + b.s; a += 1) map[j * W + a] = i;
+      const x = boxX[i]!;
+      const y = boxY[i]!;
+      const s = boxS[i]!;
+      for (let j = y; j < y + s; j += 1) for (let a = x; a < x + s; a += 1) map[j * W + a] = i;
     }
   }
 
@@ -336,31 +349,34 @@ export class AdaptivePixelFluid {
     this.saved = 1;
   }
 
-  private rebuild(B: readonly Box[], size: number, map: Int32Array): void {
+  private rebuild(B: BoxArray, size: number, map: Int32Array): void {
     if (!this.saved) this.snapshot();
+    const boxX = B.x;
+    const boxY = B.y;
+    const boxS = B.s;
     for (let i = 0; i < size; i += 1) {
-      const b = B[i]!;
+      const x = boxX[i]!;
+      const y = boxY[i]!;
+      const s = boxS[i]!;
       let sum = 0;
-      for (let y = b.y; y < b.y + b.s; y += 1)
-        for (let x = b.x; x < b.x + b.s; x += 1) {
-          const q = this.owner[y * W + x] ?? -1;
+      for (let j = y; j < y + s; j += 1)
+        for (let k = x; k < x + s; k += 1) {
+          const q = this.owner[j * W + k] ?? -1;
           if (q >= 0) sum += this.p[q] ?? 0;
         }
-      this.rhs[i] = sum / (b.s * b.s);
+      this.rhs[i] = sum / (s * s);
     }
     this.n = size;
     this.m = 0;
     this.owner = map;
     for (let i = 0; i < this.n; i += 1) {
-      const b = this.cells[i]!;
-      const source = B[i]!;
-      b.x = source.x;
-      b.y = source.y;
-      b.s = source.s;
+      const x = boxX[i]!;
+      const y = boxY[i]!;
+      const s = boxS[i]!;
+      this.cells.x[i] = x;
+      this.cells.y[i] = y;
+      this.cells.s[i] = s;
       this.p[i] = this.rhs[i]!;
-      const x = b.x;
-      const y = b.y;
-      const s = b.s;
       const h = s >> 1;
       this.sponge[i] =
         this.at(map, x - 1, y + h) < 0 ||
@@ -399,7 +415,7 @@ export class AdaptivePixelFluid {
             this.edgeX[j] = d ? mid : line;
             this.edgeY[j] = d ? line : mid;
             this.edgeSpeed[j] = speed / len;
-            this.edgeDist[j] = (s + B[q]!.s) * 0.5;
+            this.edgeDist[j] = (s + boxS[q]!) * 0.5;
             this.edgeAxis[j] = d;
             this.edgeLen[j] = len;
             this.m += 1;
@@ -426,6 +442,10 @@ export class AdaptivePixelFluid {
       this.core[t] = (this.touch[t] ?? 0) > this.now || (this.awake[t] ?? 0) > this.now ? 1 : 0;
     }
     let size = 0;
+    let minColumn = C;
+    let maxColumn = -1;
+    let minRow = R;
+    let maxRow = -1;
     for (let t = 0; t < NT; t += 1) {
       const col = t % C;
       const row = (t / C) | 0;
@@ -434,20 +454,35 @@ export class AdaptivePixelFluid {
         for (let i = col - 1; i <= col + 1; i += 1)
           if (i >= 0 && i < C && j >= 0 && j < R) on |= this.core[i + j * C]!;
       this.active[t] = on ? 1 : 0;
-      if (on) size = this.divide(col * S, row * S, S, size, st, count);
+      if (on) {
+        size = this.divide(col * S, row * S, S, size, st, count);
+        if (col < minColumn) minColumn = col;
+        if (col > maxColumn) maxColumn = col;
+        if (row < minRow) minRow = row;
+        if (row > maxRow) maxRow = row;
+      }
     }
+    this.activeMinX = minColumn * S;
+    this.activeMaxX = maxColumn < 0 ? this.activeMinX - 1 : (maxColumn + 1) * S;
+    this.activeMinY = minRow * S;
+    this.activeMaxY = maxRow < 0 ? this.activeMinY - 1 : (maxRow + 1) * S;
     const map = this.owner === this.ownersA ? this.ownersB : this.ownersA;
-    let current: readonly Box[] = this.plan0;
+    let current: BoxArray = this.plan0;
     for (let pass = 0; ; pass += 1) {
       this.stamp(map, current, size);
       if (pass === 4) break;
-      const out: Box[] = current === this.plan0 ? this.plan1 : this.plan0;
+      const out: BoxArray = current === this.plan0 ? this.plan1 : this.plan0;
+      const curX = current.x;
+      const curY = current.y;
+      const curS = current.s;
+      const outX = out.x;
+      const outY = out.y;
+      const outS = out.s;
       let next = 0;
       for (let i = 0; i < size; i += 1) {
-        const b = current[i]!;
-        const x = b.x;
-        const y = b.y;
-        const s = b.s;
+        const x = curX[i]!;
+        const y = curY[i]!;
+        const s = curS[i]!;
         const h = s / 2;
         let split = false;
         if (s > 2)
@@ -460,17 +495,15 @@ export class AdaptivePixelFluid {
           }
         if (split) {
           for (let j = 0; j < 4; j += 1) {
-            const box = out[next]!;
-            box.x = x + (j % 2) * h;
-            box.y = y + ((j / 2) | 0) * h;
-            box.s = h;
+            outX[next] = x + (j % 2) * h;
+            outY[next] = y + ((j / 2) | 0) * h;
+            outS[next] = h;
             next += 1;
           }
         } else {
-          const box = out[next]!;
-          box.x = x;
-          box.y = y;
-          box.s = s;
+          outX[next] = x;
+          outY[next] = y;
+          outS[next] = s;
           next += 1;
         }
       }
@@ -482,9 +515,9 @@ export class AdaptivePixelFluid {
       let i = 0;
       while (
         i < this.n &&
-        current[i]!.x === this.cells[i]!.x &&
-        current[i]!.y === this.cells[i]!.y &&
-        current[i]!.s === this.cells[i]!.s
+        current.x[i] === this.cells.x[i] &&
+        current.y[i] === this.cells.y[i] &&
+        current.s[i] === this.cells.s[i]
       )
         i += 1;
       if (i === this.n) return 0;
@@ -497,11 +530,13 @@ export class AdaptivePixelFluid {
     const dx = dt / 7;
     const strength = 0.94 * (1 - smooth((this.now - this.ob.time - 0.024) / 0.14));
     for (let i = 0; i < this.n; i += 1) {
-      const b = this.cells[i]!;
-      const x = b.x + b.s * 0.5;
-      const y = b.y + b.s * 0.5;
-      const direct = b.s === 1 && b.x > 0 && b.y > 0 && b.x < W - 1 && b.y < H - 1;
-      const k = b.y * W + b.x;
+      const bx = this.cells.x[i]!;
+      const by = this.cells.y[i]!;
+      const bs = this.cells.s[i]!;
+      const x = bx + bs * 0.5;
+      const y = by + bs * 0.5;
+      const direct = bs === 1 && bx > 0 && by > 0 && bx < W - 1 && by < H - 1;
+      const k = by * W + bx;
       const aa = direct ? (this.cx[k] ?? 0) : this.sample(this.cx, x - 0.5, y - 0.5);
       const cc = direct ? (this.cy[k] ?? 0) : this.sample(this.cy, x - 0.5, y - 0.5);
       let q = this.sample(this.wake, x - 0.5 - dx * aa, y - 0.5 - dx * cc) * (1 - 2.1 * dt);
@@ -640,7 +675,7 @@ export class AdaptivePixelFluid {
       }
     }
     for (let i = 0; i < this.n; i += 1) {
-      const s = this.cells[i]!.s;
+      const s = this.cells.s[i]!;
       this.ax[i] = (this.ax[i] ?? 0) / (2 * s);
       this.ay[i] = (this.ay[i] ?? 0) / (2 * s);
     }
@@ -661,52 +696,52 @@ export class AdaptivePixelFluid {
       this.wasActive[t] = this.active[t]!;
     }
     for (let i = 0; i < this.n; i += 1) {
-      const z = this.cells[i]!;
-      const s = z.s;
+      const zx = this.cells.x[i]!;
+      const zy = this.cells.y[i]!;
+      const s = this.cells.s[i]!;
+      const cellsS = this.cells.s;
       const cx = this.cx;
       const cy = this.cy;
       const shear = this.shear;
       const wake = this.wake;
       if (s === 1) {
-        const x = z.x;
-        const y = z.y;
-        const k = x + y * W;
-        const a = this.neighbor(x - 1, y, i);
-        const b = this.neighbor(x + 1, y, i);
-        const c = this.neighbor(x, y - 1, i);
-        const d = this.neighbor(x, y + 1, i);
+        const k = zx + zy * W;
+        const a = this.neighbor(zx - 1, zy, i);
+        const b = this.neighbor(zx + 1, zy, i);
+        const c = this.neighbor(zx, zy - 1, i);
+        const d = this.neighbor(zx, zy + 1, i);
         cx[k] = this.ax[i] ?? 0;
         cy[k] = this.ay[i] ?? 0;
         wake[k] = this.stir[i] ?? 0;
         shear[k] =
-          (((this.ay[b] ?? 0) - (this.ay[a] ?? 0)) * 2) /
-            (this.cells[a]!.s + 2 + this.cells[b]!.s) -
-          (((this.ax[d] ?? 0) - (this.ax[c] ?? 0)) * 2) / (this.cells[c]!.s + 2 + this.cells[d]!.s);
+          (((this.ay[b] ?? 0) - (this.ay[a] ?? 0)) * 2) / (cellsS[a]! + 2 + cellsS[b]!) -
+          (((this.ax[d] ?? 0) - (this.ax[c] ?? 0)) * 2) / (cellsS[c]! + 2 + cellsS[d]!);
         continue;
       }
-      for (let y = z.y; y < z.y + s; y += 1) {
-        const a = this.neighbor(z.x - 1, y, i);
-        const b = this.neighbor(z.x + s, y, i);
-        const xx = this.cells[a]!.s + 2 * s + this.cells[b]!.s;
-        for (let x = z.x; x < z.x + s; x += 1) {
-          const c = this.neighbor(x, z.y - 1, i);
-          const d = this.neighbor(x, z.y + s, i);
+      const axI = this.ax[i] ?? 0;
+      const ayI = this.ay[i] ?? 0;
+      const wakeI = this.stir[i] ?? 0;
+      for (let y = zy; y < zy + s; y += 1) {
+        const a = this.neighbor(zx - 1, y, i);
+        const b = this.neighbor(zx + s, y, i);
+        const xx = cellsS[a]! + 2 * s + cellsS[b]!;
+        const axA = this.ax[a] ?? 0;
+        const axB = this.ax[b] ?? 0;
+        const ayA = this.ay[a] ?? 0;
+        const ayB = this.ay[b] ?? 0;
+        const axDelta = axB - axA;
+        const ayDelta = ayB - ayA;
+        for (let x = zx; x < zx + s; x += 1) {
+          const c = this.neighbor(x, zy - 1, i);
+          const d = this.neighbor(x, zy + s, i);
           const k = y * W + x;
-          const yy = this.cells[c]!.s + 2 * s + this.cells[d]!.s;
-          const gx = (2 * (x - z.x) + 1 - s) / xx;
-          const gy = (2 * (y - z.y) + 1 - s) / yy;
-          cx[k] =
-            (this.ax[i] ?? 0) +
-            ((this.ax[b] ?? 0) - (this.ax[a] ?? 0)) * gx +
-            ((this.ax[d] ?? 0) - (this.ax[c] ?? 0)) * gy;
-          cy[k] =
-            (this.ay[i] ?? 0) +
-            ((this.ay[b] ?? 0) - (this.ay[a] ?? 0)) * gx +
-            ((this.ay[d] ?? 0) - (this.ay[c] ?? 0)) * gy;
-          shear[k] =
-            (((this.ay[b] ?? 0) - (this.ay[a] ?? 0)) * 2) / xx -
-            (((this.ax[d] ?? 0) - (this.ax[c] ?? 0)) * 2) / yy;
-          wake[k] = this.stir[i] ?? 0;
+          const yy = cellsS[c]! + 2 * s + cellsS[d]!;
+          const gx = (2 * (x - zx) + 1 - s) / xx;
+          const gy = (2 * (y - zy) + 1 - s) / yy;
+          cx[k] = axI + axDelta * gx + ((this.ax[d] ?? 0) - (this.ax[c] ?? 0)) * gy;
+          cy[k] = ayI + ayDelta * gx + ((this.ay[d] ?? 0) - (this.ay[c] ?? 0)) * gy;
+          shear[k] = (ayDelta * 2) / xx - (((this.ax[d] ?? 0) - (this.ax[c] ?? 0)) * 2) / yy;
+          wake[k] = wakeI;
         }
       }
     }
@@ -757,6 +792,12 @@ export class AdaptivePixelFluid {
     const xSpeeds = this.dxp;
     const ySpeeds = this.dyp;
     const memories = this.memoryPoint;
+    const hasActive = this.n !== 0;
+    // 留一个格子的采样外沿，保证活跃区边界外的双线性零点与全图采样一致。
+    const fluidMinX = this.activeMinX - 1.5;
+    const fluidMaxX = this.activeMaxX + 1.5;
+    const fluidMinY = this.activeMinY - 1.5;
+    const fluidMaxY = this.activeMaxY + 1.5;
     for (let i = 0; i < count; i += 1) {
       const pt = this.points[i]!;
       let x = xs[i]!;
@@ -796,9 +837,11 @@ export class AdaptivePixelFluid {
           sy += (b * extend - oy) / 7;
         }
       }
-      const U = this.n ? this.sample(this.u, sx, sy - 0.5) : 0;
-      const V = this.n ? this.sample(this.v, sx - 0.5, sy) : 0;
-      const w = this.n ? this.sample(this.wake, px - 0.5, py - 0.5) : 0;
+      const insideFluid = sx >= fluidMinX && sx <= fluidMaxX && sy >= fluidMinY && sy <= fluidMaxY;
+      const insideWake = px >= fluidMinX && px <= fluidMaxX && py >= fluidMinY && py <= fluidMaxY;
+      const U = hasActive && insideFluid ? this.sample(this.u, sx, sy - 0.5) : 0;
+      const V = hasActive && insideFluid ? this.sample(this.v, sx - 0.5, sy) : 0;
+      const w = hasActive && insideWake ? this.sample(this.wake, px - 0.5, py - 0.5) : 0;
       if (!(U || V || w || previousMemory || r2 || dxSpeed || dySpeed)) continue;
       const local = Math.max(w * 1.42, Math.min(0.7, Math.hypot(U, V) / 410));
       const memory = Math.max(local, previousMemory * decay(dt * (1.39 + 0.42 * pt.q)));

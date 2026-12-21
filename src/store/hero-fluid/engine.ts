@@ -80,6 +80,10 @@ const LINK_BUCKETS = 8;
 const POINTER_GRAB_DISTANCE = 140;
 const POINTER_GRAB_MAX_OPACITY = 0.62;
 const POINTER_GRAB_MAX_LINKS = 10;
+/** 背景星座缓慢漂移时按约 60Hz 重绘，高刷屏不必逐刷新提交整张画布。 */
+const AMBIENT_IDLE_FRAME_SECONDS = 1 / 60;
+/** 背景落定后保留一小段满帧过渡，随后再降低缓慢漂移的重绘频率。 */
+const AMBIENT_IDLE_GRACE_SECONDS = 0.5;
 
 const packRgba = (red: number, green: number, blue: number, alpha: number): number => {
   return (((alpha & 255) << 24) | ((blue & 255) << 16) | ((green & 255) << 8) | (red & 255)) >>> 0;
@@ -113,6 +117,8 @@ export class HeroFluidEngine {
   private readonly resolveOrangeBand?: () => BackdropBand | null;
   private readonly nodeTargetX: Float64Array;
   private readonly nodeTargetY: Float64Array;
+  private readonly flightControlX: Float64Array;
+  private readonly flightControlY: Float64Array;
   private readonly wakeOffsetX: Float64Array;
   private readonly wakeOffsetY: Float64Array;
   private readonly wakeVelocityX: Float64Array;
@@ -121,6 +127,11 @@ export class HeroFluidEngine {
   private readonly linkY: Float64Array;
   private readonly pointerLinkIndices = new Int32Array(POINTER_GRAB_MAX_LINKS);
   private readonly pointerLinkDistances = new Float64Array(POINTER_GRAB_MAX_LINKS);
+  private readonly restColor: number;
+  private readonly starCss: string;
+  private readonly starOnOrangeCss: string;
+  private readonly lineCss: string;
+  private readonly lineOnOrangeCss: string;
   private readonly linkBuckets: number[][][] = Array.from({ length: 2 }, () =>
     Array.from({ length: LINK_BUCKETS }, () => []),
   );
@@ -164,6 +175,10 @@ export class HeroFluidEngine {
   private frameTimeEmaMs = 16.7;
   private slowTime = 0;
   private downgradeCooldown = 0;
+  private hasWakeMotion = false;
+  private ambientIdleAccumulator = 0;
+  private ambientIdleTime = 0;
+  private deferredRenderDt = 0;
 
   constructor(options: HeroFluidEngineOptions) {
     if (options.particles.length === 0) {
@@ -177,6 +192,16 @@ export class HeroFluidEngine {
     this.logoScale = this.logoWidth / SLOGAN_REFERENCE_WIDTH;
     this.palette = options.palette;
     this.particles = options.particles;
+    this.restColor = packRgba(
+      Math.round(this.palette.accent.r),
+      Math.round(this.palette.accent.g),
+      Math.round(this.palette.accent.b),
+      255,
+    );
+    this.starCss = rgbToCss(this.palette.star);
+    this.starOnOrangeCss = rgbToCss(this.palette.starOnOrange);
+    this.lineCss = rgbToCss(this.palette.constellationLine);
+    this.lineOnOrangeCss = rgbToCss(this.palette.constellationLineOnOrange);
     this.nodeCount = getConstellationNodeCount(this.particles.length);
     this.tier = options.tier;
     this.onTierChange = options.onTierChange;
@@ -195,6 +220,16 @@ export class HeroFluidEngine {
     );
     this.nodeTargetX = new Float64Array(this.nodeCount);
     this.nodeTargetY = new Float64Array(this.nodeCount);
+    // 炸开控制点只依赖像素静态数据，启动时预算避免过渡帧重复三角函数。
+    this.flightControlX = new Float64Array(this.particles.length);
+    this.flightControlY = new Float64Array(this.particles.length);
+    for (let index = 0; index < this.particles.length; index += 1) {
+      const particle = this.particles[index]!;
+      this.flightControlX[index] =
+        particle.homeX + Math.cos(particle.flightAngle) * particle.flightDistance;
+      this.flightControlY[index] =
+        particle.homeY + Math.sin(particle.flightAngle) * particle.flightDistance;
+    }
     this.wakeOffsetX = new Float64Array(this.nodeCount);
     this.wakeOffsetY = new Float64Array(this.nodeCount);
     this.wakeVelocityX = new Float64Array(this.nodeCount);
@@ -222,7 +257,7 @@ export class HeroFluidEngine {
     this.linkAlphas = new Float32Array(this.linkCapacity * 2);
     this.configureSurface();
     this.allocateLinkBuffers();
-    this.render(0, 0, 0, false);
+    this.render(0, 0, false, isAmbientPointerPhase(this.pageProgress) || this.pageProgress > 0);
   }
 
   private get budget() {
@@ -259,7 +294,9 @@ export class HeroFluidEngine {
   }
 
   private allocateLinkBuffers(): void {
-    this.linkCapacity = Math.max(1, Math.round(this.width * this.height * 0.0024));
+    const config = this.createConfig();
+    const maxByDegree = Math.floor((this.nodeCount * config.maxDegree) / 2);
+    this.linkCapacity = Math.max(1, Math.min(config.maxEdges, maxByDegree));
     this.linkPositions = new Float32Array(this.linkCapacity * 6);
     this.linkAlphas = new Float32Array(this.linkCapacity * 2);
   }
@@ -380,11 +417,58 @@ export class HeroFluidEngine {
       }
     }
 
+    // 首屏完全落定且没有残留水流、尾流或连线时，像素与底色都未变化，
+    // 跳过整帧重绘可让空闲占用回到仅保留 rAF 心跳的水平。
+    if (
+      this.pageProgress <= 0 &&
+      morph === 0 &&
+      this.flow.life === 0 &&
+      !this.hasWakeMotion &&
+      this.constellations.activeCount === 0
+    ) {
+      this.ambientIdleAccumulator = 0;
+      this.ambientIdleTime = 0;
+      this.deferredRenderDt = 0;
+      return;
+    }
+
+    const allowNewLinks =
+      isAmbientPointerPhase(this.pageProgress) || (direction >= 0 && this.pageProgress > 0);
+    let renderDt = particleDt;
+    const canThrottleAmbient = ambientSettled && !this.ambientPointer.active && !this.hasWakeMotion;
+
+    if (canThrottleAmbient) {
+      this.ambientIdleTime += particleDt;
+
+      if (this.ambientIdleTime <= AMBIENT_IDLE_GRACE_SECONDS) {
+        this.ambientIdleAccumulator = 0;
+      } else {
+        this.ambientIdleAccumulator += particleDt;
+
+        if (this.ambientIdleAccumulator < AMBIENT_IDLE_FRAME_SECONDS) {
+          this.deferredRenderDt += particleDt;
+          return;
+        }
+
+        this.ambientIdleAccumulator -= AMBIENT_IDLE_FRAME_SECONDS;
+        renderDt += this.deferredRenderDt;
+        this.deferredRenderDt = 0;
+      }
+    } else {
+      this.ambientIdleTime = 0;
+      this.ambientIdleAccumulator = 0;
+
+      if (this.deferredRenderDt > 0) {
+        renderDt += this.deferredRenderDt;
+        this.deferredRenderDt = 0;
+      }
+    }
+
     this.render(
-      particleDt,
+      renderDt,
       morph,
-      direction,
       isAmbientPointerPhase(this.pageProgress) && this.ambientPointer.active,
+      allowNewLinks,
     );
     this.monitorPerformance(rawDt);
   }
@@ -408,11 +492,10 @@ export class HeroFluidEngine {
   private render(
     dt: number,
     morph: number,
-    direction: TurnDirection,
     ambientPointerActive: boolean,
+    allowNewLinks: boolean,
   ): void {
     const words = this.words;
-    words.fill(0);
     const width = this.pixelWidth;
     const height = this.pixelHeight;
     const density = this.density;
@@ -426,25 +509,57 @@ export class HeroFluidEngine {
     const nodeScale = clamp(Math.sqrt(area / (1440 * 900)), 0.72, 1.08);
     const restSizeCss = (PIXEL_PITCH + 0.56) * logoScale;
     const accent = this.palette.accent;
-    const band = this.resolveOrangeBand?.() ?? null;
-    const pointer = this.ambientPointer;
+    const restColor = this.restColor;
     const particles = this.particles;
+
+    // 首屏静息/搅动阶段没有飞行与星座，按统一方块半径直接写像素缓冲。
+    if (
+      morph === 0 &&
+      !this.hasWakeMotion &&
+      this.constellations.activeCount === 0 &&
+      !allowNewLinks &&
+      !ambientPointerActive
+    ) {
+      words.fill(0);
+      const radius = Math.max(0.5, restSizeCss * density * 0.5);
+      const flowX = this.flow.x;
+      const flowY = this.flow.y;
+      const particleCount = particles.length;
+
+      for (let index = 0; index < particleCount; index += 1) {
+        const px = centerX + flowX[index]! * coordinateScale;
+        const py = centerY + flowY[index]! * coordinateScale;
+        const left = Math.max(0, Math.round(px - radius));
+        const right = Math.min(width, Math.max(left + 1, Math.round(px + radius)));
+        const top = Math.max(0, Math.round(py - radius));
+        const bottom = Math.min(height, Math.max(top + 1, Math.round(py + radius)));
+
+        if (left < right && top < bottom) {
+          for (let row = top; row < bottom; row += 1) {
+            words.fill(restColor, row * width + left, row * width + right);
+          }
+        }
+      }
+
+      this.context.putImageData(this.imageData, 0, 0);
+      return;
+    }
+
+    // 首屏字形阶段不绘制星座和连线，无需每帧读取布局获取反色带。
+    const band = morph > 0 ? (this.resolveOrangeBand?.() ?? null) : null;
+    const pointer = this.ambientPointer;
     const nodeTargetX = this.nodeTargetX;
     const nodeTargetY = this.nodeTargetY;
     const wakeOffsetX = this.wakeOffsetX;
     const wakeOffsetY = this.wakeOffsetY;
     const wakeVelocityX = this.wakeVelocityX;
     const wakeVelocityY = this.wakeVelocityY;
-    const restColor = packRgba(
-      Math.round(accent.r),
-      Math.round(accent.g),
-      Math.round(accent.b),
-      255,
-    );
     this.updateAmbientPointerVelocity(dt, ambientPointerActive);
     const pointerSpeed = Math.hypot(pointer.vx, pointer.vy);
     const wakeActive = ambientPointerActive && pointerSpeed > 8;
     const wakeDecay = Math.exp(-WAKE_DAMPING * dt);
+
+    let anyWakeMotion = false;
 
     for (let nodeIndex = 0; nodeIndex < this.nodeCount; nodeIndex += 1) {
       const particle = particles[nodeIndex * PIXEL_NODE_STRIDE]!;
@@ -487,108 +602,138 @@ export class HeroFluidEngine {
         wakeVelocityY[nodeIndex] = vy;
         wakeOffsetX[nodeIndex] = offsetX;
         wakeOffsetY[nodeIndex] = offsetY;
+
+        if (vx !== 0 || vy !== 0 || offsetX !== 0 || offsetY !== 0) {
+          anyWakeMotion = true;
+        }
       }
 
       nodeTargetX[nodeIndex] = baseTargetX + offsetX / safeLogoScale;
       nodeTargetY[nodeIndex] = baseTargetY + offsetY / safeLogoScale;
     }
 
-    for (
-      let nodeIndex = 0, groupStart = 0;
-      groupStart < particles.length;
-      nodeIndex += 1, groupStart += PIXEL_NODE_STRIDE
-    ) {
-      const leader = particles[groupStart]!;
-      const groupEnd = Math.min(groupStart + PIXEL_NODE_STRIDE, particles.length);
+    this.hasWakeMotion = anyWakeMotion;
 
-      for (let index = groupStart; index < groupEnd; index += 1) {
-        const particle = particles[index]!;
-        const isLeader = index === groupStart;
-        const localProgress = clamp01(morph * particle.flightRate);
-        let x = this.flow.x[index]!;
-        let y = this.flow.y[index]!;
-        let sizeCss = restSizeCss;
-        let shape = 0;
+    const allConverged = morph >= 1;
 
-        if (localProgress >= 1) {
-          // 同组像素最终合并成一个星座节点，只绘制组长。
-          if (!isLeader) {
-            continue;
-          }
+    if (allConverged) {
+      // 全部像素已收敛到星座节点，只有组长参与连线位置写回，不再扫描全部像素。
+      for (let nodeIndex = 0; nodeIndex < this.nodeCount; nodeIndex += 1) {
+        this.linkX[nodeIndex] = nodeTargetX[nodeIndex]! * logoScale;
+        this.linkY[nodeIndex] = nodeTargetY[nodeIndex]! * logoScale;
+      }
 
-          x = nodeTargetX[nodeIndex]!;
-          y = nodeTargetY[nodeIndex]!;
-          shape = 1;
-          sizeCss = lerp(1.45, 2.55, leader.nodeSizeNorm) * nodeScale;
-        } else if (localProgress > 0) {
-          const travel = easeExplode(localProgress);
-          const controlX =
-            particle.homeX + Math.cos(particle.flightAngle) * particle.flightDistance;
-          const controlY =
-            particle.homeY + Math.sin(particle.flightAngle) * particle.flightDistance;
-          const inverse = 1 - travel;
-          const targetX = nodeTargetX[nodeIndex]!;
-          const targetY = nodeTargetY[nodeIndex]!;
-          x = inverse * inverse * x + 2 * inverse * travel * controlX + travel * travel * targetX;
-          y = inverse * inverse * y + 2 * inverse * travel * controlY + travel * travel * targetY;
-          shape = smoothstep(0.5, 0.98, localProgress);
-          const swell = 1 + 0.36 * Math.sin(Math.PI * clamp01(localProgress / 0.58)) * (1 - shape);
-          const nodeCss = lerp(1.45, 2.55, leader.nodeSizeNorm) * nodeScale;
-          sizeCss = lerp(restSizeCss * swell, nodeCss, shape);
-        }
+      // 像素缓冲全程为空，只需清空上一帧的 Canvas2D 星点与连线。
+      this.context.clearRect(0, 0, width, height);
+    } else {
+      words.fill(0);
 
-        // 星座节点改为统一绘制圆点，不再写入方块像素缓冲。
-        if (shape < 1) {
-          const cssY = this.height / 2 + y * logoScale;
-          const onOrange = band !== null && cssY >= band.top && cssY <= band.bottom;
-          const target = onOrange ? this.palette.starOnOrange : this.palette.star;
-          const radius = Math.max(0.5, sizeCss * density * 0.5);
-          const visibleRadius = shape > 0 && onOrange ? radius * 1.08 : radius;
-          const px = centerX + x * coordinateScale;
-          const py = centerY + y * coordinateScale;
-          const left = Math.max(0, Math.round(px - visibleRadius));
-          const right = Math.min(width, Math.max(left + 1, Math.round(px + visibleRadius)));
-          const top = Math.max(0, Math.round(py - visibleRadius));
-          const bottom = Math.min(height, Math.max(top + 1, Math.round(py + visibleRadius)));
+      for (
+        let nodeIndex = 0, groupStart = 0;
+        groupStart < particles.length;
+        nodeIndex += 1, groupStart += PIXEL_NODE_STRIDE
+      ) {
+        const leader = particles[groupStart]!;
+        const groupEnd = Math.min(groupStart + PIXEL_NODE_STRIDE, particles.length);
 
-          if (left < right && top < bottom) {
-            const color =
-              shape === 0
-                ? restColor
-                : packRgba(
-                    Math.round(lerp(accent.r, target.r, shape)),
-                    Math.round(lerp(accent.g, target.g, shape)),
-                    Math.round(lerp(accent.b, target.b, shape)),
-                    Math.round(lerp(255, AMBIENT_ALPHA, shape)),
-                  );
+        for (let index = groupStart; index < groupEnd; index += 1) {
+          const particle = particles[index]!;
+          const isLeader = index === groupStart;
+          const localProgress = clamp01(morph * particle.flightRate);
+          let x: number;
+          let y: number;
+          let sizeCss = restSizeCss;
+          let shape = 0;
 
-            for (let row = top; row < bottom; row += 1) {
-              words.fill(color, row * width + left, row * width + right);
+          if (localProgress >= 1) {
+            // 同组像素最终合并成一个星座节点，只绘制组长。
+            if (!isLeader) {
+              continue;
+            }
+
+            x = nodeTargetX[nodeIndex]!;
+            y = nodeTargetY[nodeIndex]!;
+            shape = 1;
+            sizeCss = lerp(1.45, 2.55, leader.nodeSizeNorm) * nodeScale;
+          } else {
+            x = this.flow.x[index]!;
+            y = this.flow.y[index]!;
+
+            if (localProgress > 0) {
+              const travel = easeExplode(localProgress);
+              const controlX = this.flightControlX[index]!;
+              const controlY = this.flightControlY[index]!;
+              const inverse = 1 - travel;
+              const targetX = nodeTargetX[nodeIndex]!;
+              const targetY = nodeTargetY[nodeIndex]!;
+              x =
+                inverse * inverse * x + 2 * inverse * travel * controlX + travel * travel * targetX;
+              y =
+                inverse * inverse * y + 2 * inverse * travel * controlY + travel * travel * targetY;
+              shape = smoothstep(0.5, 0.98, localProgress);
+              const swell =
+                1 + 0.36 * Math.sin(Math.PI * clamp01(localProgress / 0.58)) * (1 - shape);
+              const nodeCss = lerp(1.45, 2.55, leader.nodeSizeNorm) * nodeScale;
+              sizeCss = lerp(restSizeCss * swell, nodeCss, shape);
             }
           }
-        }
 
-        if (isLeader) {
-          this.linkX[nodeIndex] = x * logoScale;
-          this.linkY[nodeIndex] = y * logoScale;
+          // 星座节点改为统一绘制圆点，不再写入方块像素缓冲。
+          if (shape < 1) {
+            const cssY = this.height / 2 + y * logoScale;
+            const onOrange = band !== null && cssY >= band.top && cssY <= band.bottom;
+            const target = onOrange ? this.palette.starOnOrange : this.palette.star;
+            const radius = Math.max(0.5, sizeCss * density * 0.5);
+            const visibleRadius = shape > 0 && onOrange ? radius * 1.08 : radius;
+            const px = centerX + x * coordinateScale;
+            const py = centerY + y * coordinateScale;
+            const left = Math.max(0, Math.round(px - visibleRadius));
+            const right = Math.min(width, Math.max(left + 1, Math.round(px + visibleRadius)));
+            const top = Math.max(0, Math.round(py - visibleRadius));
+            const bottom = Math.min(height, Math.max(top + 1, Math.round(py + visibleRadius)));
+
+            if (left < right && top < bottom) {
+              const color =
+                shape === 0
+                  ? restColor
+                  : packRgba(
+                      Math.round(lerp(accent.r, target.r, shape)),
+                      Math.round(lerp(accent.g, target.g, shape)),
+                      Math.round(lerp(accent.b, target.b, shape)),
+                      Math.round(lerp(255, AMBIENT_ALPHA, shape)),
+                    );
+
+              for (let row = top; row < bottom; row += 1) {
+                words.fill(color, row * width + left, row * width + right);
+              }
+            }
+          }
+
+          if (isLeader) {
+            this.linkX[nodeIndex] = x * logoScale;
+            this.linkY[nodeIndex] = y * logoScale;
+          }
         }
       }
+
+      this.context.putImageData(this.imageData, 0, 0);
     }
 
-    this.context.putImageData(this.imageData, 0, 0);
-    this.drawConstellationStars(morph, band, nodeScale);
+    if (morph > 0) {
+      this.drawConstellationStars(morph, band, nodeScale);
+    }
 
     // 去程一开始就允许布线，让连线随炸开同步生长；回程只回收不再新建。
-    const allowNewLinks =
-      isAmbientPointerPhase(this.pageProgress) || (direction >= 0 && this.pageProgress > 0);
-    this.constellations.update(this.linkX, this.linkY, dt, morph, allowNewLinks);
-    const edgeCount = this.constellations.writeVertices(
-      this.linkPositions,
-      this.linkAlphas,
-      this.linkCapacity,
-      morph,
-    );
-    this.drawLinks(edgeCount, band);
+    if (morph > 0 || allowNewLinks || this.constellations.activeCount > 0) {
+      this.constellations.update(this.linkX, this.linkY, dt, morph, allowNewLinks);
+      const edgeCount = this.constellations.writeVertices(
+        this.linkPositions,
+        this.linkAlphas,
+        this.linkCapacity,
+        morph,
+      );
+      this.drawLinks(edgeCount, band);
+    }
 
     if (ambientPointerActive) {
       this.drawPointerLinks(band);
@@ -611,31 +756,46 @@ export class HeroFluidEngine {
     context.save();
     context.globalAlpha = AMBIENT_ALPHA / 255;
 
-    for (let nodeIndex = 0; nodeIndex < this.nodeCount; nodeIndex += 1) {
-      const leader = particles[nodeIndex * particlesPerGroup]!;
+    // 同色圆点合并为一条路径，只切换一次样式并提交一次填充，避免逐点状态切换。
+    for (let colorKind = 0; colorKind < 2; colorKind += 1) {
+      let pathStarted = false;
 
-      if (morph * leader.flightRate < 1) {
-        continue;
+      for (let nodeIndex = 0; nodeIndex < this.nodeCount; nodeIndex += 1) {
+        const leader = particles[nodeIndex * particlesPerGroup]!;
+
+        if (morph * leader.flightRate < 1) {
+          continue;
+        }
+
+        const x = this.nodeTargetX[nodeIndex]!;
+        const y = this.nodeTargetY[nodeIndex]!;
+        const cssY = this.height / 2 + y * this.logoScale;
+        const onOrange = band !== null && cssY >= band.top && cssY <= band.bottom;
+
+        if ((onOrange ? 1 : 0) !== colorKind) {
+          continue;
+        }
+
+        const sizeCss = lerp(1.45, 2.55, leader.nodeSizeNorm) * nodeScale;
+        const radius = Math.max(0.5, sizeCss * this.density * 0.5);
+        const visibleRadius = onOrange ? radius * 1.08 : radius;
+        const drawX = centerX + x * coordinateScale;
+        const drawY = centerY + y * coordinateScale;
+
+        if (!pathStarted) {
+          context.fillStyle = colorKind === 1 ? this.starOnOrangeCss : this.starCss;
+          context.beginPath();
+          pathStarted = true;
+        }
+
+        // 每个圆点显式开启子路径，避免批量 arc 之间出现连接直线。
+        context.moveTo(drawX + visibleRadius, drawY);
+        context.arc(drawX, drawY, visibleRadius, 0, Math.PI * 2);
       }
 
-      const x = this.nodeTargetX[nodeIndex]!;
-      const y = this.nodeTargetY[nodeIndex]!;
-      const sizeCss = lerp(1.45, 2.55, leader.nodeSizeNorm) * nodeScale;
-      const radius = Math.max(0.5, sizeCss * this.density * 0.5);
-      const cssY = this.height / 2 + y * this.logoScale;
-      const onOrange = band !== null && cssY >= band.top && cssY <= band.bottom;
-      const visibleRadius = onOrange ? radius * 1.08 : radius;
-
-      context.fillStyle = rgbToCss(onOrange ? this.palette.starOnOrange : this.palette.star);
-      context.beginPath();
-      context.arc(
-        centerX + x * coordinateScale,
-        centerY + y * coordinateScale,
-        visibleRadius,
-        0,
-        Math.PI * 2,
-      );
-      context.fill();
+      if (pathStarted) {
+        context.fill();
+      }
     }
 
     context.restore();
@@ -650,7 +810,6 @@ export class HeroFluidEngine {
     const pixelCenterY = this.pixelHeight / 2;
     const pointerX = pixelCenterX + pointer.x * this.density;
     const pointerY = pixelCenterY + pointer.y * this.density;
-    const lineColors = [this.palette.constellationLine, this.palette.constellationLineOnOrange];
     const selectedNodes = this.pointerLinkIndices;
     const selectedDistances = this.pointerLinkDistances;
     let selectedCount = 0;
@@ -713,7 +872,7 @@ export class HeroFluidEngine {
       const cssY = this.height / 2 + linkY;
       const onOrange = band !== null && cssY >= band.top && cssY <= band.bottom;
       context.globalAlpha = alpha;
-      context.strokeStyle = rgbToCss(lineColors[onOrange ? 1 : 0]!);
+      context.strokeStyle = onOrange ? this.lineOnOrangeCss : this.lineCss;
       context.beginPath();
       context.moveTo(pixelCenterX + linkX * this.density, pixelCenterY + linkY * this.density);
       context.lineTo(pointerX, pointerY);
@@ -775,14 +934,13 @@ export class HeroFluidEngine {
     }
 
     const context = this.context;
-    const lineColors = [this.palette.constellationLine, this.palette.constellationLineOnOrange];
     context.save();
     context.lineCap = "round";
     context.lineJoin = "round";
     context.lineWidth = Math.max(1, this.density * 1.08);
 
     for (let kind = 0; kind < 2; kind += 1) {
-      context.strokeStyle = rgbToCss(lineColors[kind]!);
+      context.strokeStyle = kind === 1 ? this.lineOnOrangeCss : this.lineCss;
       context.lineWidth = Math.max(1, this.density);
 
       for (let bucketIndex = 0; bucketIndex < LINK_BUCKETS; bucketIndex += 1) {
@@ -854,7 +1012,12 @@ export class HeroFluidEngine {
     this.wakeVelocityY.fill(0);
     this.constellations.reseed(this.nodeCount, this.width, this.height, this.createConfig());
     this.allocateLinkBuffers();
-    this.render(0, this.timeline.value, 0, false);
+    this.render(
+      0,
+      this.timeline.value,
+      false,
+      isAmbientPointerPhase(this.pageProgress) || this.pageProgress > 0,
+    );
   }
 
   getDebugSnapshot(): EngineDebugSnapshot {
