@@ -17,11 +17,11 @@ const makeMask = (indices: number[]): Uint8Array => {
 };
 
 describe("像素采样与分组星座节点", () => {
-  it("每十二个像素共享一个目标、轨道与节点大小，但各自拥有不同的飞行弧线", () => {
-    const mask = makeMask([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 300]);
+  it("每四十八个像素共享一个目标、轨道与节点大小，但各自拥有不同的飞行弧线", () => {
+    const mask = makeMask(Array.from({ length: 49 }, (_, index) => index));
     const particles = createPixelParticles(mask);
-    expect(PIXEL_NODE_STRIDE).toBe(12);
-    expect(particles.length).toBe(13);
+    expect(PIXEL_NODE_STRIDE).toBe(48);
+    expect(particles.length).toBe(49);
 
     for (let index = 1; index < PIXEL_NODE_STRIDE; index += 1) {
       expect(particles[index]!.ambientNormX).toBe(particles[0]!.ambientNormX);
@@ -29,16 +29,17 @@ describe("像素采样与分组星座节点", () => {
       expect(particles[index]!.orbitOmega).toBe(particles[0]!.orbitOmega);
       expect(particles[index]!.nodeSizeNorm).toBe(particles[0]!.nodeSizeNorm);
       expect(particles[index]!.flightAngle).not.toBe(particles[0]!.flightAngle);
+      expect(particles[index]!.flightRate).toBeGreaterThanOrEqual(1);
     }
 
     expect(particles[0]!.orbitAmplitudeNorm).toBeGreaterThan(0.015);
-    expect(particles[12]!.ambientNormX).not.toBe(particles[0]!.ambientNormX);
+    expect(particles[48]!.ambientNormX).not.toBe(particles[0]!.ambientNormX);
     expect(createPixelParticles(mask)[0]).toEqual(particles[0]);
   });
 
-  it("9520 个像素生成约原先配对节点数的六分之一，节点数较上一版再减半", () => {
-    expect(getConstellationNodeCount(9520)).toBe(Math.ceil(4760 / 6));
-    expect(PIXEL_NODE_STRIDE).toBe(12);
+  it("9520 个像素按四十八像素分组生成 199 个星座节点", () => {
+    expect(getConstellationNodeCount(9520)).toBe(199);
+    expect(PIXEL_NODE_STRIDE).toBe(48);
   });
 
   it("静态海报是由同一份 SVG 采样掩码生成的橙色像素 SVG", () => {

@@ -26,7 +26,13 @@ const makeMask = (pixelCount: number): Uint8Array => {
 };
 
 const createContext = () => {
-  const drawCalls = { putImageData: 0, stroke: 0, segments: [] as LineSegment[] };
+  const drawCalls = {
+    putImageData: 0,
+    stroke: 0,
+    arc: 0,
+    fill: 0,
+    segments: [] as LineSegment[],
+  };
   let pathStartX = 0;
   let pathStartY = 0;
   const context = {
@@ -52,10 +58,17 @@ const createContext = () => {
     stroke: (): void => {
       drawCalls.stroke += 1;
     },
+    arc: (): void => {
+      drawCalls.arc += 1;
+    },
+    fill: (): void => {
+      drawCalls.fill += 1;
+    },
     lineCap: "butt",
     lineJoin: "miter",
     lineWidth: 1,
     strokeStyle: "",
+    fillStyle: "",
     globalAlpha: 1,
   } as unknown as CanvasRenderingContext2D;
 
@@ -93,7 +106,7 @@ describe("HeroFluidEngine 分组星座", () => {
       nodes: Math.ceil(620 / PIXEL_NODE_STRIDE),
       solver: "TS",
     });
-    expect(engine.getDebugSnapshot().nodes).toBe(Math.ceil(Math.ceil(620 / 2) / 6));
+    expect(engine.getDebugSnapshot().nodes).toBe(Math.ceil(620 / 48));
 
     engine.setPageProgress(0.3);
     engine.update(1 / 60);
@@ -101,8 +114,25 @@ describe("HeroFluidEngine 分组星座", () => {
     engine.dispose();
   });
 
+  it("星座视图下每组像素只绘制一个圆点", () => {
+    const { engine, drawCalls } = createTestEngine();
+    engine.setPageProgress(1);
+
+    for (let frame = 0; frame < 12; frame += 1) {
+      engine.update(1 / 60);
+    }
+
+    const arcBefore = drawCalls.arc;
+    const fillBefore = drawCalls.fill;
+    engine.update(1 / 60);
+    const nodeCount = engine.getDebugSnapshot().nodes;
+    expect(drawCalls.arc - arcBefore).toBe(nodeCount);
+    expect(drawCalls.fill - fillBefore).toBe(nodeCount);
+    engine.dispose();
+  });
+
   it("环境态下鼠标悬停向附近节点连线，移出后立即清除", () => {
-    const { engine, drawCalls } = createTestEngine(6200);
+    const { engine, drawCalls } = createTestEngine(12000);
     const clientX = 500;
     const clientY = 400;
     const density = Math.min(

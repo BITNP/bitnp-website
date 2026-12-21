@@ -427,7 +427,6 @@ export class HeroFluidEngine {
     const nodeScale = clamp(Math.sqrt(area / (1440 * 900)), 0.72, 1.08);
     const restSizeCss = (PIXEL_PITCH + 0.56) * logoScale;
     const accent = this.palette.accent;
-    const star = this.palette.star;
     const band = this.resolveOrangeBand?.() ?? null;
     const pointer = this.ambientPointer;
     const particles = this.particles;
@@ -442,18 +441,6 @@ export class HeroFluidEngine {
       Math.round(accent.g),
       Math.round(accent.b),
       255,
-    );
-    const ambientStarColor = packRgba(
-      Math.round(lerp(accent.r, star.r, 1)),
-      Math.round(lerp(accent.g, star.g, 1)),
-      Math.round(lerp(accent.b, star.b, 1)),
-      Math.round(lerp(255, AMBIENT_ALPHA, 1)),
-    );
-    const onOrangeStarColor = packRgba(
-      Math.round(lerp(accent.r, this.palette.starOnOrange.r, 1)),
-      Math.round(lerp(accent.g, this.palette.starOnOrange.g, 1)),
-      Math.round(lerp(accent.b, this.palette.starOnOrange.b, 1)),
-      Math.round(lerp(255, AMBIENT_ALPHA, 1)),
     );
     this.updateAmbientPointerVelocity(dt, ambientPointerActive);
     const pointerSpeed = Math.hypot(pointer.vx, pointer.vy);
@@ -551,26 +538,24 @@ export class HeroFluidEngine {
           sizeCss = lerp(restSizeCss * swell, nodeCss, shape);
         }
 
-        const cssY = this.height / 2 + y * logoScale;
-        const onOrange = band !== null && cssY >= band.top && cssY <= band.bottom;
-        const target = onOrange ? this.palette.starOnOrange : this.palette.star;
-        const radius = Math.max(0.5, sizeCss * density * 0.5);
-        const visibleRadius = shape > 0 && onOrange ? radius * 1.08 : radius;
-        const px = centerX + x * coordinateScale;
-        const py = centerY + y * coordinateScale;
-        const left = Math.max(0, Math.round(px - visibleRadius));
-        const right = Math.min(width, Math.max(left + 1, Math.round(px + visibleRadius)));
-        const top = Math.max(0, Math.round(py - visibleRadius));
-        const bottom = Math.min(height, Math.max(top + 1, Math.round(py + visibleRadius)));
+        // 星座节点改为统一绘制圆点，不再写入方块像素缓冲。
+        if (shape < 1) {
+          const cssY = this.height / 2 + y * logoScale;
+          const onOrange = band !== null && cssY >= band.top && cssY <= band.bottom;
+          const target = onOrange ? this.palette.starOnOrange : this.palette.star;
+          const radius = Math.max(0.5, sizeCss * density * 0.5);
+          const visibleRadius = shape > 0 && onOrange ? radius * 1.08 : radius;
+          const px = centerX + x * coordinateScale;
+          const py = centerY + y * coordinateScale;
+          const left = Math.max(0, Math.round(px - visibleRadius));
+          const right = Math.min(width, Math.max(left + 1, Math.round(px + visibleRadius)));
+          const top = Math.max(0, Math.round(py - visibleRadius));
+          const bottom = Math.min(height, Math.max(top + 1, Math.round(py + visibleRadius)));
 
-        if (left < right && top < bottom) {
-          const color =
-            shape === 0
-              ? restColor
-              : shape === 1
-                ? onOrange
-                  ? onOrangeStarColor
-                  : ambientStarColor
+          if (left < right && top < bottom) {
+            const color =
+              shape === 0
+                ? restColor
                 : packRgba(
                     Math.round(lerp(accent.r, target.r, shape)),
                     Math.round(lerp(accent.g, target.g, shape)),
@@ -578,8 +563,9 @@ export class HeroFluidEngine {
                     Math.round(lerp(255, AMBIENT_ALPHA, shape)),
                   );
 
-          for (let row = top; row < bottom; row += 1) {
-            words.fill(color, row * width + left, row * width + right);
+            for (let row = top; row < bottom; row += 1) {
+              words.fill(color, row * width + left, row * width + right);
+            }
           }
         }
 
@@ -591,6 +577,7 @@ export class HeroFluidEngine {
     }
 
     this.context.putImageData(this.imageData, 0, 0);
+    this.drawConstellationStars(morph, band, nodeScale);
 
     const allowNewLinks =
       isAmbientPointerPhase(this.pageProgress) ||
@@ -607,6 +594,52 @@ export class HeroFluidEngine {
     if (ambientPointerActive) {
       this.drawPointerLinks(band);
     }
+  }
+
+  /** 每组像素收敛后只保留一个抗锯齿圆点，位于网状连线下方。 */
+  private drawConstellationStars(
+    morph: number,
+    band: BackdropBand | null,
+    nodeScale: number,
+  ): void {
+    const context = this.context;
+    const particles = this.particles;
+    const centerX = this.pixelWidth / 2;
+    const centerY = this.pixelHeight / 2;
+    const coordinateScale = this.logoScale * this.density;
+    const particlesPerGroup = PIXEL_NODE_STRIDE;
+
+    context.save();
+    context.globalAlpha = AMBIENT_ALPHA / 255;
+
+    for (let nodeIndex = 0; nodeIndex < this.nodeCount; nodeIndex += 1) {
+      const leader = particles[nodeIndex * particlesPerGroup]!;
+
+      if (morph * leader.flightRate < 1) {
+        continue;
+      }
+
+      const x = this.nodeTargetX[nodeIndex]!;
+      const y = this.nodeTargetY[nodeIndex]!;
+      const sizeCss = lerp(1.45, 2.55, leader.nodeSizeNorm) * nodeScale;
+      const radius = Math.max(0.5, sizeCss * this.density * 0.5);
+      const cssY = this.height / 2 + y * this.logoScale;
+      const onOrange = band !== null && cssY >= band.top && cssY <= band.bottom;
+      const visibleRadius = onOrange ? radius * 1.08 : radius;
+
+      context.fillStyle = rgbToCss(onOrange ? this.palette.starOnOrange : this.palette.star);
+      context.beginPath();
+      context.arc(
+        centerX + x * coordinateScale,
+        centerY + y * coordinateScale,
+        visibleRadius,
+        0,
+        Math.PI * 2,
+      );
+      context.fill();
+    }
+
+    context.restore();
   }
 
   /** 仿 vue-particles 的 hover grab：只保留最近的若干节点向指针连线，距离越近越清晰。 */

@@ -5,8 +5,8 @@ export const PIXEL_MASK_WIDTH = 280;
 export const PIXEL_MASK_HEIGHT = 138;
 export const PIXEL_PITCH = 4;
 export const SLOGAN_REFERENCE_WIDTH = 1120;
-/** 每组共享一个星座节点的采样像素数；十二像素在当前节点量级上再减半。 */
-export const PIXEL_NODE_STRIDE = 12;
+/** 每组共享一个星座节点的采样像素数。 */
+export const PIXEL_NODE_STRIDE = 48;
 
 const R2_X = 0.7548776662466927;
 const R2_Y = 0.5698402909980532;
@@ -154,7 +154,8 @@ export const createPixelParticles = (mask: Uint8Array): PixelParticle[] => {
         nodeSizeNorm: leader.nodeSizeNorm,
         flightAngle,
         flightDistance: 75 + radius * 0.35 + random() * 145,
-        flightRate: 0.9 + random() * 0.22,
+        // 不早于主体散开，保证星座视图里每组像素全部收敛到同一节点。
+        flightRate: 1 + random() * 0.22,
         fluidQ: random(),
         driftX: Math.fround(1.65 * Math.sin(random() * Math.PI * 2)),
         driftY: Math.fround(1.65 * Math.cos(random() * Math.PI * 2)),
