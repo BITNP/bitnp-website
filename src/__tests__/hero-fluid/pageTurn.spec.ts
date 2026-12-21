@@ -132,6 +132,12 @@ describe("SnapMotion 临界阻尼吸附", () => {
       previous = value;
     }
 
+    expect(up.done).toBe(false);
+
+    for (let frame = 48; frame < 72; frame += 1) {
+      up.step(1 / 60);
+    }
+
     expect(up.done).toBe(true);
     expect(up.progress).toBe(1);
     expect(previousVelocity).toBeLessThanOrEqual(0);
@@ -139,7 +145,7 @@ describe("SnapMotion 临界阻尼吸附", () => {
     const down = new SnapMotion(0.72, 0);
     let previousDown = 0.72;
 
-    for (let frame = 0; frame < 48; frame += 1) {
+    for (let frame = 0; frame < 72; frame += 1) {
       const value = down.step(1 / 60);
       expect(value).toBeLessThanOrEqual(previousDown);
       expect(value).toBeGreaterThanOrEqual(0);

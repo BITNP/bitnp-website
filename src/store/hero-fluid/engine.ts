@@ -78,6 +78,8 @@ const WAKE_SPRING = 5.2;
 const WAKE_DAMPING = 4;
 const MAX_WAKE_OFFSET = 46;
 const LINK_BUCKETS = 8;
+const POINTER_GRAB_DISTANCE = 140;
+const POINTER_GRAB_MAX_OPACITY = 0.62;
 
 const packRgba = (red: number, green: number, blue: number, alpha: number): number => {
   return (((alpha & 255) << 24) | ((blue & 255) << 16) | ((green & 255) << 8) | (red & 255)) >>> 0;
@@ -255,7 +257,7 @@ export class HeroFluidEngine {
   }
 
   private allocateLinkBuffers(): void {
-    this.linkCapacity = Math.max(1, Math.round(this.width * this.height * 0.00026));
+    this.linkCapacity = Math.max(1, Math.round(this.width * this.height * 0.0024));
     this.linkPositions = new Float32Array(this.linkCapacity * 6);
     this.linkAlphas = new Float32Array(this.linkCapacity * 2);
   }
@@ -598,6 +600,57 @@ export class HeroFluidEngine {
       morph,
     );
     this.drawLinks(edgeCount, band);
+
+    if (ambientPointerActive) {
+      this.drawPointerLinks(band);
+    }
+  }
+
+  /** 仿 vue-particles 的 hover grab：鼠标附近节点向指针连线，距离越近越清晰。 */
+  private drawPointerLinks(band: BackdropBand | null): void {
+    const pointer = this.ambientPointer;
+    const maxDistanceSquared = POINTER_GRAB_DISTANCE * POINTER_GRAB_DISTANCE;
+    const context = this.context;
+    const pixelCenterX = this.pixelWidth / 2;
+    const pixelCenterY = this.pixelHeight / 2;
+    const pointerX = pixelCenterX + pointer.x * this.density;
+    const pointerY = pixelCenterY + pointer.y * this.density;
+    const lineColors = [this.palette.constellationLine, this.palette.constellationLineOnOrange];
+
+    context.save();
+    context.lineCap = "round";
+    context.lineJoin = "round";
+    context.lineWidth = Math.max(1, this.density * 1.15);
+
+    for (let nodeIndex = 0; nodeIndex < this.nodeCount; nodeIndex += 1) {
+      const linkX = this.linkX[nodeIndex]!;
+      const linkY = this.linkY[nodeIndex]!;
+      const deltaX = linkX - pointer.x;
+      const deltaY = linkY - pointer.y;
+      const distanceSquared = deltaX * deltaX + deltaY * deltaY;
+
+      if (distanceSquared >= maxDistanceSquared) {
+        continue;
+      }
+
+      const distance = Math.sqrt(distanceSquared);
+      const alpha = POINTER_GRAB_MAX_OPACITY * (1 - distance / POINTER_GRAB_DISTANCE);
+
+      if (alpha <= 0.003) {
+        continue;
+      }
+
+      const cssY = this.height / 2 + linkY;
+      const onOrange = band !== null && cssY >= band.top && cssY <= band.bottom;
+      context.globalAlpha = alpha;
+      context.strokeStyle = rgbToCss(lineColors[onOrange ? 1 : 0]!);
+      context.beginPath();
+      context.moveTo(pixelCenterX + linkX * this.density, pixelCenterY + linkY * this.density);
+      context.lineTo(pointerX, pointerY);
+      context.stroke();
+    }
+
+    context.restore();
   }
 
   private drawLinks(edgeCount: number, band: BackdropBand | null): void {

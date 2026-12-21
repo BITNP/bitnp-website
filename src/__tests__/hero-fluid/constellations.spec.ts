@@ -7,11 +7,10 @@ import {
 } from "@/store/hero-fluid/constellations";
 
 const makeConfig = (overrides: Partial<ConstellationConfig> = {}): ConstellationConfig => ({
-  minGap: 30,
-  maxGap: 100,
-  maxDegree: 2,
-  maxEdges: 24,
-  attemptsPerTick: 24,
+  linkDistance: 70,
+  maxDegree: 3,
+  maxEdges: 80,
+  attemptsPerTick: 300,
   generationInterval: 0.05,
   createChance: 1,
   ...overrides,
@@ -56,20 +55,19 @@ const degreeMap = (links: ConstellationLinkSnapshot[], count: number): number[] 
   return degree;
 };
 
-describe("星座连线间距带与生命周期", () => {
-  it("只连接落在最小与最大距离之间的稀疏粒子，并尊重连接度上限", () => {
-    const positions = makeGrid(6, 4, 46);
+describe("星座邻居网状连线", () => {
+  it("在连接距离内织出复杂网状结构，并遵守度数与边数上限", () => {
+    const positions = makeGrid(8, 5, 25);
     const field = new ConstellationField(positions.count, 500, 400, makeConfig(), 77);
     run(field, positions.x, positions.y, 20);
     const links = field.snapshot();
 
-    expect(links.length).toBeGreaterThan(3);
-    expect(links.length).toBeLessThanOrEqual(24);
+    expect(links.length).toBeGreaterThan(positions.count);
+    expect(links.length).toBeLessThanOrEqual(80);
 
     for (const link of links) {
       expect(link.a).not.toBe(link.b);
-      expect(link.distance).toBeGreaterThanOrEqual(30);
-      expect(link.distance).toBeLessThanOrEqual(100);
+      expect(link.distance).toBeLessThanOrEqual(70 * 0.96);
       expect(link.opacity).toBeGreaterThan(0);
     }
 
@@ -77,29 +75,33 @@ describe("星座连线间距带与生命周期", () => {
       new Set(links.map((link) => [Math.min(link.a, link.b), Math.max(link.a, link.b)].join(":")))
         .size,
     ).toBe(links.length);
-    expect(Math.max(...degreeMap(links, positions.count))).toBeLessThanOrEqual(2);
+    expect(Math.max(...degreeMap(links, positions.count))).toBeLessThanOrEqual(3);
 
-    const outputPositions = new Float32Array(24 * 6);
-    const outputAlphas = new Float32Array(24 * 2);
-    const written = field.writeVertices(outputPositions, outputAlphas, 24, 1);
+    const nearest = links.reduce((best, link) => (link.distance < best.distance ? link : best));
+    const farthest = links.reduce((worst, link) => (link.distance > worst.distance ? link : worst));
+    expect(nearest.opacity).toBeGreaterThan(farthest.opacity);
+
+    const outputPositions = new Float32Array(80 * 6);
+    const outputAlphas = new Float32Array(80 * 2);
+    const written = field.writeVertices(outputPositions, outputAlphas, 80, 1);
     expect(written).toBe(links.length);
     expect(outputAlphas[0]).toBeGreaterThan(0);
   });
 
-  it("过近或过远都不成边，凝成阶段和回收阶段不生成新连线", () => {
-    const tooCloseX = new Float64Array([-10, 10]);
-    const tooCloseY = new Float64Array([0, 0]);
-    const tooClose = new ConstellationField(2, 500, 400, makeConfig(), 11);
-    run(tooClose, tooCloseX, tooCloseY, 30);
-    expect(tooClose.activeCount).toBe(0);
+  it("近距离邻居直接相连，超过连接距离不连，凝形和回收阶段不生成", () => {
+    const nearX = new Float64Array([-10, 10]);
+    const nearY = new Float64Array([0, 0]);
+    const near = new ConstellationField(2, 500, 400, makeConfig(), 11);
+    run(near, nearX, nearY, 10);
+    expect(near.activeCount).toBe(1);
 
-    const tooFarX = new Float64Array([-120, 120]);
-    const tooFarY = new Float64Array([0, 0]);
-    const tooFar = new ConstellationField(2, 500, 400, makeConfig(), 11);
-    run(tooFar, tooFarX, tooFarY, 30);
-    expect(tooFar.activeCount).toBe(0);
+    const farX = new Float64Array([-120, 120]);
+    const farY = new Float64Array([0, 0]);
+    const far = new ConstellationField(2, 500, 400, makeConfig(), 11);
+    run(far, farX, farY, 10);
+    expect(far.activeCount).toBe(0);
 
-    const positions = makeGrid(4, 3, 48);
+    const positions = makeGrid(4, 3, 25);
     const formed = new ConstellationField(positions.count, 500, 400, makeConfig(), 12);
     run(formed, positions.x, positions.y, 20, 0.1, true);
     expect(formed.activeCount).toBe(0);
@@ -110,17 +112,18 @@ describe("星座连线间距带与生命周期", () => {
   });
 
   it("回程关闭新连线后先淡出再移除，字形凝实时不残留连接", () => {
-    const positions = makeGrid(5, 4, 46);
-    const field = new ConstellationField(positions.count, 500, 400, makeConfig(), 21);
+    const positions = makeGrid(5, 4, 25);
+    const config = makeConfig({ maxEdges: 40 });
+    const field = new ConstellationField(positions.count, 500, 400, config, 21);
     run(field, positions.x, positions.y, 20);
     expect(field.activeCount).toBeGreaterThan(0);
 
     field.update(positions.x, positions.y, 0.05, 1, false);
     expect(field.activeCount).toBeGreaterThan(0);
 
-    const positionsBuffer = new Float32Array(24 * 6);
-    const alphasBuffer = new Float32Array(24 * 2);
-    expect(field.writeVertices(positionsBuffer, alphasBuffer, 24, 0.25)).toBe(0);
+    const positionsBuffer = new Float32Array(40 * 6);
+    const alphasBuffer = new Float32Array(40 * 2);
+    expect(field.writeVertices(positionsBuffer, alphasBuffer, 40, 0.25)).toBe(0);
 
     run(field, positions.x, positions.y, 16, 1, false);
     expect(field.activeCount).toBe(0);

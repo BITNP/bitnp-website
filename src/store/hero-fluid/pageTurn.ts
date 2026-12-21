@@ -5,7 +5,8 @@ export const HERO_DISSOLVE_END = 0.68;
 /** 回程时触点凝聚到末段，给归位力留出稳定字形的时间。 */
 export const HERO_GATHER_START = 0.12;
 export const MATRIX_FADE_END = 0.42;
-export const SNAP_OMEGA = 10.5;
+export const SNAP_OMEGA = 7.2;
+export const SNAP_SETTLE_TIME = 0.9;
 export const SNAP_COMMIT_VELOCITY = 0.45;
 export const HERO_POINTER_EPSILON = 0.0005;
 /** 保留少量线性项，让翻页起势和回程两端都没有迟滞死区。 */
@@ -246,7 +247,7 @@ export class SnapMotion {
       (coefficient - SNAP_OMEGA * (offset + coefficient * this.elapsed)) * decay;
 
     if (
-      this.elapsed >= 0.62 ||
+      this.elapsed >= SNAP_SETTLE_TIME ||
       (Math.abs(this.currentProgress - target) < 0.001 && Math.abs(this.currentVelocity) < 0.02)
     ) {
       this.currentProgress = target;

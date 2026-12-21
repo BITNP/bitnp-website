@@ -148,7 +148,7 @@ describe("IndexView 首屏滚动控制", () => {
     expect(matrix.props("active")).toBe(true);
 
     pressKey("PageDown");
-    let now = advance(0, 55);
+    let now = advance(0, 75);
     await nextTick();
     expect(mockScrollY).toBe(900);
     expect(heroProgress).toBe(1);
@@ -158,7 +158,7 @@ describe("IndexView 首屏滚动控制", () => {
     expect(matrix.props("active")).toBe(false);
 
     pressKey("PageUp");
-    now = advance(now, 55);
+    now = advance(now, 75);
     await nextTick();
     expect(mockScrollY).toBe(0);
     expect(heroProgress).toBe(0);
@@ -178,7 +178,7 @@ describe("IndexView 首屏滚动控制", () => {
     mockScrollY = 780;
     window.dispatchEvent(new Event("scroll"));
     pressKey("ArrowUp");
-    advance(0, 55);
+    advance(0, 75);
     expect(mockScrollY).toBe(0);
     expect(heroProgress).toBe(0);
     wrapper.unmount();

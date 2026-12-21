@@ -8,6 +8,13 @@ import {
   createPixelParticles,
 } from "@/store/hero-fluid/pixels";
 
+interface LineSegment {
+  fromX: number;
+  fromY: number;
+  toX: number;
+  toY: number;
+}
+
 const makeMask = (pixelCount: number): Uint8Array => {
   const mask = new Uint8Array(PIXEL_MASK_WIDTH * PIXEL_MASK_HEIGHT);
 
@@ -19,7 +26,9 @@ const makeMask = (pixelCount: number): Uint8Array => {
 };
 
 const createContext = () => {
-  const drawCalls = { putImageData: 0, stroke: 0 };
+  const drawCalls = { putImageData: 0, stroke: 0, segments: [] as LineSegment[] };
+  let pathStartX = 0;
+  let pathStartY = 0;
   const context = {
     createImageData: (width: number, height: number): ImageData => ({
       data: new Uint8ClampedArray(width * height * 4),
@@ -33,8 +42,13 @@ const createContext = () => {
     save: (): void => {},
     restore: (): void => {},
     beginPath: (): void => {},
-    moveTo: (): void => {},
-    lineTo: (): void => {},
+    moveTo: (x: number, y: number): void => {
+      pathStartX = x;
+      pathStartY = y;
+    },
+    lineTo: (x: number, y: number): void => {
+      drawCalls.segments.push({ fromX: pathStartX, fromY: pathStartY, toX: x, toY: y });
+    },
     stroke: (): void => {
       drawCalls.stroke += 1;
     },
@@ -48,25 +62,31 @@ const createContext = () => {
   return { context, drawCalls };
 };
 
+const createTestEngine = () => {
+  const particles = createPixelParticles(makeMask(620));
+  const { context, drawCalls } = createContext();
+  const canvas = document.createElement("canvas");
+  Object.defineProperty(canvas, "getContext", { value: () => context });
+  const engine = new HeroFluidEngine({
+    canvas,
+    viewportWidth: 1024,
+    viewportHeight: 768,
+    particles,
+    palette: buildHeroPalette(
+      { r: 255, g: 150, b: 68 },
+      { r: 188, g: 92, b: 42 },
+      { r: 143, g: 73, b: 38 },
+      { r: 255, g: 243, b: 222 },
+    ),
+    tier: "high",
+  });
+
+  return { engine, drawCalls };
+};
+
 describe("HeroFluidEngine 分组星座", () => {
   it("按六像素一组创建节点并在炸开过程中正常渲染", () => {
-    const particles = createPixelParticles(makeMask(620));
-    const { context, drawCalls } = createContext();
-    const canvas = document.createElement("canvas");
-    Object.defineProperty(canvas, "getContext", { value: () => context });
-    const engine = new HeroFluidEngine({
-      canvas,
-      viewportWidth: 1024,
-      viewportHeight: 768,
-      particles,
-      palette: buildHeroPalette(
-        { r: 255, g: 150, b: 68 },
-        { r: 188, g: 92, b: 42 },
-        { r: 143, g: 73, b: 38 },
-        { r: 255, g: 243, b: 222 },
-      ),
-      tier: "high",
-    });
+    const { engine, drawCalls } = createTestEngine();
 
     expect(engine.getDebugSnapshot()).toMatchObject({
       particles: 620,
@@ -78,6 +98,36 @@ describe("HeroFluidEngine 分组星座", () => {
     engine.setPageProgress(0.3);
     engine.update(1 / 60);
     expect(drawCalls.putImageData).toBeGreaterThan(1);
+    engine.dispose();
+  });
+
+  it("环境态下鼠标悬停向附近节点连线，移出后立即清除", () => {
+    const { engine, drawCalls } = createTestEngine();
+    const clientX = 500;
+    const clientY = 400;
+    const density = Math.min(
+      1.35,
+      window.devicePixelRatio || 1,
+      Math.sqrt(1_800_000 / (1024 * 768)),
+    );
+    const pointerCanvasX = 512 + (clientX - 512) * density;
+    const pointerCanvasY = 384 + (clientY - 384) * density;
+    const countPointerLinks = (): number =>
+      drawCalls.segments.filter(
+        (segment) =>
+          Math.abs(segment.toX - pointerCanvasX) < 1e-6 &&
+          Math.abs(segment.toY - pointerCanvasY) < 1e-6,
+      ).length;
+
+    engine.setPageProgress(1);
+    engine.setPointerSample(clientX, clientY);
+    engine.update(1 / 60);
+    const hoverLinkCount = countPointerLinks();
+    expect(hoverLinkCount).toBeGreaterThan(0);
+
+    engine.clearPointer();
+    engine.update(1 / 60);
+    expect(countPointerLinks()).toBe(hoverLinkCount);
     engine.dispose();
   });
 });

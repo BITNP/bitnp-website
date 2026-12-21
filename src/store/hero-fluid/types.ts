@@ -6,9 +6,9 @@ export interface HeroQualityBudget {
 }
 
 export const HERO_QUALITY_BUDGETS: Record<HeroQualityTier, HeroQualityBudget> = {
-  high: { densityCap: 1.35, linkAttempts: 120 },
-  medium: { densityCap: 1.35, linkAttempts: 82 },
-  low: { densityCap: 1.35, linkAttempts: 48 },
+  high: { densityCap: 1.35, linkAttempts: 900 },
+  medium: { densityCap: 1.35, linkAttempts: 640 },
+  low: { densityCap: 1.35, linkAttempts: 420 },
 };
 
 export const QUALITY_TIER_ORDER: readonly HeroQualityTier[] = ["high", "medium", "low"];
