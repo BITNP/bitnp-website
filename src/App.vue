@@ -12,7 +12,7 @@ body {
   margin: 0;
   padding: 0;
   height: min(100dvh, 100vh);
-  width: min(100dvw, 100vw);
+  width: 100%;
   font-family: "Inter", "Helvetica Neue", "Segoe UI", sans-serif;
   font-weight: 600;
 

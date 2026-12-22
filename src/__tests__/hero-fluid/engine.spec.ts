@@ -15,6 +15,15 @@ interface LineSegment {
   toY: number;
 }
 
+interface DirtyRectCall {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  canvasWidth: number;
+  canvasHeight: number;
+}
+
 const makeMask = (pixelCount: number): Uint8Array => {
   const mask = new Uint8Array(PIXEL_MASK_WIDTH * PIXEL_MASK_HEIGHT);
 
@@ -33,6 +42,7 @@ const createContext = () => {
     arc: 0,
     fill: 0,
     segments: [] as LineSegment[],
+    dirtyRects: [] as DirtyRectCall[],
   };
   let pathStartX = 0;
   let pathStartY = 0;
@@ -43,8 +53,24 @@ const createContext = () => {
       height,
       colorSpace: "srgb",
     }),
-    putImageData: (): void => {
+    putImageData: (
+      image: ImageData,
+      _dx: number,
+      _dy: number,
+      dirtyX = 0,
+      dirtyY = 0,
+      dirtyWidth = image.width,
+      dirtyHeight = image.height,
+    ): void => {
       drawCalls.putImageData += 1;
+      drawCalls.dirtyRects.push({
+        x: dirtyX,
+        y: dirtyY,
+        width: dirtyWidth,
+        height: dirtyHeight,
+        canvasWidth: image.width,
+        canvasHeight: image.height,
+      });
     },
     clearRect: (): void => {
       drawCalls.clearRect += 1;
@@ -174,6 +200,44 @@ describe("HeroFluidEngine 分组星座", () => {
     engine.clearPointer();
     engine.update(1 / 60);
     expect(countPointerLinks()).toBe(hoverLinkCount);
+    engine.dispose();
+  });
+
+  it("首屏重绘只提交覆盖像素的局部脏矩形", () => {
+    const { engine, drawCalls } = createTestEngine();
+    const dirtyRect = drawCalls.dirtyRects[drawCalls.dirtyRects.length - 1];
+
+    expect(dirtyRect).toBeDefined();
+    if (!dirtyRect) return;
+    expect(dirtyRect.width).toBeGreaterThan(0);
+    expect(dirtyRect.height).toBeGreaterThan(0);
+    expect(dirtyRect.width * dirtyRect.height).toBeLessThan(
+      dirtyRect.canvasWidth * dirtyRect.canvasHeight,
+    );
+    engine.dispose();
+  });
+
+  it("背景悬停静止指针时仍按约 60Hz 降频重绘", () => {
+    const { engine, drawCalls } = createTestEngine(12000);
+    engine.setPageProgress(1);
+
+    for (let frame = 0; frame < 240; frame += 1) {
+      engine.update(1 / 60);
+    }
+
+    engine.setPointerSample(500, 400);
+    for (let frame = 0; frame < 160; frame += 1) {
+      engine.update(1 / 120);
+    }
+
+    const clearBefore = drawCalls.clearRect;
+    for (let frame = 0; frame < 120; frame += 1) {
+      engine.update(1 / 120);
+    }
+    const renders = drawCalls.clearRect - clearBefore;
+
+    expect(renders).toBeGreaterThan(35);
+    expect(renders).toBeLessThan(90);
     engine.dispose();
   });
 });

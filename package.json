@@ -17,7 +17,9 @@
     "lint": "run-s lint:*",
     "lint:oxlint": "oxlint . --fix",
     "lint:eslint": "eslint . --fix --cache",
-    "format": "oxfmt src/"
+    "format": "oxfmt src/",
+    "check:layout": "node scripts/check-layout.ts",
+    "benchmark:hero": "node scripts/benchmark-hero.ts --vsync"
   },
   "dependencies": {
     "pinia": "^3.0.4",

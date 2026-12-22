@@ -149,6 +149,8 @@ onBeforeUnmount((): void => {
   position: relative;
   min-height: 100vh;
   isolation: isolate;
+  /* 装饰层使用负横向 inset 与外溢的 100vw 文本带，裁剪横向溢出但保留竖向吸顶与层叠。 */
+  overflow-x: clip;
   background: rgba(var(--bg-rgb), 0.68);
 }
 

@@ -76,6 +76,8 @@ const AMBIENT_ALPHA = 77;
 const WAKE_SPRING = 5.2;
 const WAKE_DAMPING = 4;
 const MAX_WAKE_OFFSET = 46;
+/** 尾流位移或速度低于该阈值（CSS 像素）即归零，避免指数衰减残留让高刷重绘永不降频。 */
+const WAKE_SETTLE_EPSILON = 0.01;
 const LINK_BUCKETS = 8;
 const POINTER_GRAB_DISTANCE = 140;
 const POINTER_GRAB_MAX_OPACITY = 0.62;
@@ -179,6 +181,11 @@ export class HeroFluidEngine {
   private ambientIdleAccumulator = 0;
   private ambientIdleTime = 0;
   private deferredRenderDt = 0;
+  private hasDirtyPixelBounds = false;
+  private dirtyPixelLeft = 0;
+  private dirtyPixelTop = 0;
+  private dirtyPixelRight = 0;
+  private dirtyPixelBottom = 0;
 
   constructor(options: HeroFluidEngineOptions) {
     if (options.particles.length === 0) {
@@ -287,6 +294,7 @@ export class HeroFluidEngine {
     this.pixelHeight = Math.max(1, Math.round(this.height * this.density));
     this.canvas.width = this.pixelWidth;
     this.canvas.height = this.pixelHeight;
+    this.hasDirtyPixelBounds = false;
     this.canvas.style.width = `${this.width}px`;
     this.canvas.style.height = `${this.height}px`;
     this.imageData = this.context.createImageData(this.pixelWidth, this.pixelHeight);
@@ -435,7 +443,14 @@ export class HeroFluidEngine {
     const allowNewLinks =
       isAmbientPointerPhase(this.pageProgress) || (direction >= 0 && this.pageProgress > 0);
     let renderDt = particleDt;
-    const canThrottleAmbient = ambientSettled && !this.ambientPointer.active && !this.hasWakeMotion;
+    const ambientPointer = this.ambientPointer;
+    // 指针悬停但已静止、或光标刚快速移动准备激起尾流时，仍然按 60Hz 空闲节流；
+    // 只有真正存在尾流位移或持续运动时才回到满帧重绘。
+    const pointerWaking =
+      ambientPointer.active &&
+      performance.now() / 1000 - ambientPointer.lastSampleAt < 0.15 &&
+      Math.hypot(ambientPointer.rawVx, ambientPointer.rawVy) > 8;
+    const canThrottleAmbient = ambientSettled && !this.hasWakeMotion && !pointerWaking;
 
     if (canThrottleAmbient) {
       this.ambientIdleTime += particleDt;
@@ -471,6 +486,41 @@ export class HeroFluidEngine {
       allowNewLinks,
     );
     this.monitorPerformance(rawDt);
+  }
+
+  /** 只提交本帧与上一帧实际写入的像素矩形，避免每次重绘都整屏上传 ImageData。 */
+  private commitPixelBuffer(left: number, top: number, right: number, bottom: number): void {
+    let mergedLeft = left;
+    let mergedTop = top;
+    let mergedRight = right;
+    let mergedBottom = bottom;
+
+    if (this.hasDirtyPixelBounds) {
+      mergedLeft = Math.min(mergedLeft, this.dirtyPixelLeft);
+      mergedTop = Math.min(mergedTop, this.dirtyPixelTop);
+      mergedRight = Math.max(mergedRight, this.dirtyPixelRight);
+      mergedBottom = Math.max(mergedBottom, this.dirtyPixelBottom);
+    }
+
+    if (mergedLeft >= mergedRight || mergedTop >= mergedBottom) {
+      this.hasDirtyPixelBounds = false;
+      return;
+    }
+
+    this.context.putImageData(
+      this.imageData,
+      0,
+      0,
+      mergedLeft,
+      mergedTop,
+      mergedRight - mergedLeft,
+      mergedBottom - mergedTop,
+    );
+    this.dirtyPixelLeft = mergedLeft;
+    this.dirtyPixelTop = mergedTop;
+    this.dirtyPixelRight = mergedRight;
+    this.dirtyPixelBottom = mergedBottom;
+    this.hasDirtyPixelBounds = true;
   }
 
   private updateAmbientPointerVelocity(dt: number, active: boolean): void {
@@ -525,6 +575,10 @@ export class HeroFluidEngine {
       const flowX = this.flow.x;
       const flowY = this.flow.y;
       const particleCount = particles.length;
+      let dirtyLeft = width;
+      let dirtyTop = height;
+      let dirtyRight = 0;
+      let dirtyBottom = 0;
 
       for (let index = 0; index < particleCount; index += 1) {
         const px = centerX + flowX[index]! * coordinateScale;
@@ -538,10 +592,14 @@ export class HeroFluidEngine {
           for (let row = top; row < bottom; row += 1) {
             words.fill(restColor, row * width + left, row * width + right);
           }
+          dirtyLeft = Math.min(dirtyLeft, left);
+          dirtyTop = Math.min(dirtyTop, top);
+          dirtyRight = Math.max(dirtyRight, right);
+          dirtyBottom = Math.max(dirtyBottom, bottom);
         }
       }
 
-      this.context.putImageData(this.imageData, 0, 0);
+      this.commitPixelBuffer(dirtyLeft, dirtyTop, dirtyRight, dirtyBottom);
       return;
     }
 
@@ -603,7 +661,21 @@ export class HeroFluidEngine {
         wakeOffsetX[nodeIndex] = offsetX;
         wakeOffsetY[nodeIndex] = offsetY;
 
-        if (vx !== 0 || vy !== 0 || offsetX !== 0 || offsetY !== 0) {
+        if (
+          Math.abs(vx) < WAKE_SETTLE_EPSILON &&
+          Math.abs(vy) < WAKE_SETTLE_EPSILON &&
+          Math.abs(offsetX) < WAKE_SETTLE_EPSILON &&
+          Math.abs(offsetY) < WAKE_SETTLE_EPSILON
+        ) {
+          vx = 0;
+          vy = 0;
+          offsetX = 0;
+          offsetY = 0;
+          wakeVelocityX[nodeIndex] = 0;
+          wakeVelocityY[nodeIndex] = 0;
+          wakeOffsetX[nodeIndex] = 0;
+          wakeOffsetY[nodeIndex] = 0;
+        } else {
           anyWakeMotion = true;
         }
       }
@@ -625,8 +697,13 @@ export class HeroFluidEngine {
 
       // 像素缓冲全程为空，只需清空上一帧的 Canvas2D 星点与连线。
       this.context.clearRect(0, 0, width, height);
+      this.hasDirtyPixelBounds = false;
     } else {
       words.fill(0);
+      let dirtyLeft = width;
+      let dirtyTop = height;
+      let dirtyRight = 0;
+      let dirtyBottom = 0;
 
       for (
         let nodeIndex = 0, groupStart = 0;
@@ -706,6 +783,10 @@ export class HeroFluidEngine {
               for (let row = top; row < bottom; row += 1) {
                 words.fill(color, row * width + left, row * width + right);
               }
+              dirtyLeft = Math.min(dirtyLeft, left);
+              dirtyTop = Math.min(dirtyTop, top);
+              dirtyRight = Math.max(dirtyRight, right);
+              dirtyBottom = Math.max(dirtyBottom, bottom);
             }
           }
 
@@ -716,7 +797,7 @@ export class HeroFluidEngine {
         }
       }
 
-      this.context.putImageData(this.imageData, 0, 0);
+      this.commitPixelBuffer(dirtyLeft, dirtyTop, dirtyRight, dirtyBottom);
     }
 
     if (morph > 0) {

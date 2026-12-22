@@ -81,6 +81,8 @@ interface PhaseResult {
   cpuPct: number;
   gpuPct: number;
   gpuPeakPct: number;
+  gpuTotalPct: number;
+  gpuBreakdown: Record<string, number>;
   memoryMb: number;
   hotspots?: Array<{ fn: string; ms: number; pct: number }>;
 }
@@ -129,19 +131,38 @@ const waitForJson = async <T>(url: string, timeoutMs = 15000): Promise<T> => {
   throw new Error(`Timed out waiting for ${url}: ${String(lastError)}`);
 };
 
-const parseArgs = (): { url: string; out: string | null; vsync: boolean; profile: boolean } => {
+interface BenchmarkOptions {
+  url: string;
+  out: string | null;
+  vsync: boolean;
+  profile: boolean;
+  width: number;
+  height: number;
+  dpr: number;
+}
+
+const parseArgs = (): BenchmarkOptions => {
   const args = process.argv.slice(2);
   let url = "http://127.0.0.1:4173/";
   let out: string | null = null;
   let vsync = false;
   let profile = false;
+  let width = 1440;
+  let height = 900;
+  let dpr = 1;
   for (let index = 0; index < args.length; index += 1) {
     if (args[index] === "--url" && args[index + 1]) url = args[index + 1]!;
     if (args[index] === "--out" && args[index + 1]) out = args[index + 1]!;
     if (args[index] === "--vsync") vsync = true;
     if (args[index] === "--profile") profile = true;
+    if (args[index] === "--width" && args[index + 1]) width = Number(args[index + 1]);
+    if (args[index] === "--height" && args[index + 1]) height = Number(args[index + 1]);
+    if (args[index] === "--dpr" && args[index + 1]) dpr = Number(args[index + 1]);
   }
-  return { url, out, vsync, profile };
+  if (![width, height, dpr].every((value) => Number.isFinite(value) && value > 0)) {
+    throw new Error("width, height and dpr must be positive numbers.");
+  }
+  return { url, out, vsync, profile, width, height, dpr };
 };
 
 const readCsvStdout = (stream: NodeJS.ReadableStream, onLine: (parts: string[]) => void): void => {
@@ -159,14 +180,14 @@ const readCsvStdout = (stream: NodeJS.ReadableStream, onLine: (parts: string[]) 
 };
 
 const chromePath = findChrome();
-const { url, out, vsync, profile: profileEnabled } = parseArgs();
+const { url, out, vsync, profile: profileEnabled, width, height, dpr } = parseArgs();
 const port = await findFreePort();
 const profileDir = mkdtempSync(join(tmpdir(), "hero-bench-"));
 const chromeArgs = [
   "--headless=new",
   `--remote-debugging-port=${port}`,
   `--user-data-dir=${profileDir}`,
-  "--window-size=1440,900",
+  `--window-size=${width},${height}`,
   "--force-device-scale-factor=1",
   "--enable-gpu",
   "--use-angle=d3d11",
@@ -250,13 +271,23 @@ Get-Counter '\\GPU Engine(*)\\Utilization Percentage' -SampleInterval 1 -MaxSamp
     $ids = $ids
   }
   $ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-  $gpu = 0.0
+  $gpu = @{ "3d" = 0.0; "copy" = 0.0; "compute" = 0.0; "video" = 0.0; "other" = 0.0 }
   foreach ($s in $_.CounterSamples) {
-    if ($s.InstanceName -match '^pid_(\\d+)_' -and $ids.Contains([int]$Matches[1]) -and $s.InstanceName -match 'engtype_3D') {
-      $gpu += $s.CookedValue
+    if ($s.InstanceName -match '^pid_(\\d+)_' -and $ids.Contains([int]$Matches[1])) {
+      $kind = "other"
+      if ($s.InstanceName -match 'engtype_([a-z0-9]*)') {
+        switch ($Matches[1]) {
+          "3d" { $kind = "3d" }
+          "copy" { $kind = "copy" }
+          "compute" { $kind = "compute" }
+          { $_ -in @("videodecode", "videoprocessing", "videoencode") } { $kind = "video" }
+        }
+      }
+      $gpu[$kind] += $s.CookedValue
     }
   }
-  Write-Output ("{0},{1:F2}" -f $ts, $gpu)
+  $total = $gpu["3d"] + $gpu["copy"] + $gpu["compute"] + $gpu["video"] + $gpu["other"]
+  Write-Output ("{0},{1:F2},{2:F2},{3:F2},{4:F2},{5:F2},{6:F2}" -f $ts, $gpu["3d"], $gpu["copy"], $gpu["compute"], $gpu["video"], $gpu["other"], $total)
 }
 `,
   ],
@@ -264,15 +295,33 @@ Get-Counter '\\GPU Engine(*)\\Utilization Percentage' -SampleInterval 1 -MaxSamp
 );
 
 const cpuSamples: Array<{ ts: number; cpuSeconds: number; memoryMb: number }> = [];
-const gpuSamples: Array<{ ts: number; gpuPct: number }> = [];
+interface GpuSample {
+  ts: number;
+  gpu3d: number;
+  copy: number;
+  compute: number;
+  video: number;
+  other: number;
+  total: number;
+}
+
+const gpuSamples: GpuSample[] = [];
 readCsvStdout(cpuSampler.stdout, (parts) => {
   if (parts.length !== 3) return;
   const sample = { ts: Number(parts[0]), cpuSeconds: Number(parts[1]), memoryMb: Number(parts[2]) };
   if (Object.values(sample).every(Number.isFinite)) cpuSamples.push(sample);
 });
 readCsvStdout(gpuSampler.stdout, (parts) => {
-  if (parts.length !== 2) return;
-  const sample = { ts: Number(parts[0]), gpuPct: Number(parts[1]) };
+  if (parts.length !== 7) return;
+  const sample: GpuSample = {
+    ts: Number(parts[0]),
+    gpu3d: Number(parts[1]),
+    copy: Number(parts[2]),
+    compute: Number(parts[3]),
+    video: Number(parts[4]),
+    other: Number(parts[5]),
+    total: Number(parts[6]),
+  };
   if (Object.values(sample).every(Number.isFinite)) gpuSamples.push(sample);
 });
 
@@ -291,9 +340,9 @@ try {
   await cdp.send("Performance.enable");
   if (profileEnabled) await cdp.send("Profiler.enable");
   await cdp.send("Emulation.setDeviceMetricsOverride", {
-    width: 1440,
-    height: 900,
-    deviceScaleFactor: 1,
+    width,
+    height,
+    deviceScaleFactor: dpr,
     mobile: false,
   });
   await cdp.send("Page.navigate", { url });
@@ -316,7 +365,10 @@ try {
       `(() => {
         const canvas = document.querySelector(".hero-fluid-canvas");
         const poster = document.querySelector(".hero-slogan--poster");
-        return Boolean(canvas && canvas.width > 1 && poster && poster.classList.contains("hero-slogan--hidden"));
+        const staticPoster = document.querySelector(".hero-slogan");
+        if (!staticPoster) return false;
+        if (!poster) return true;
+        return Boolean(canvas && canvas.width > 1 && poster.classList.contains("hero-slogan--hidden"));
       })()`,
     );
     if (ready) break;
@@ -425,9 +477,19 @@ try {
     const cpuPct = (cpuCores / logicalCpus) * 100;
     const memoryMb = phaseCpu.length > 0 ? phaseCpu[phaseCpu.length - 1]!.memoryMb : 0;
 
-    const phaseGpu = gpuSamples.filter((sample) => sample.ts >= startMs - 100 && sample.ts <= endMs + 100 && sample.gpuPct >= 0);
-    const gpuPct = phaseGpu.length > 0 ? phaseGpu.reduce((sum, sample) => sum + sample.gpuPct, 0) / phaseGpu.length : 0;
-    const gpuPeakPct = phaseGpu.length > 0 ? Math.max(...phaseGpu.map((sample) => sample.gpuPct)) : 0;
+    const phaseGpu = gpuSamples.filter((sample) => sample.ts >= startMs - 100 && sample.ts <= endMs + 100);
+    const meanGpu = (pick: (sample: GpuSample) => number): number =>
+      phaseGpu.length > 0 ? phaseGpu.reduce((sum, sample) => sum + pick(sample), 0) / phaseGpu.length : 0;
+    const gpuPct = meanGpu((sample) => sample.gpu3d);
+    const gpuPeakPct = phaseGpu.length > 0 ? Math.max(...phaseGpu.map((sample) => sample.gpu3d)) : 0;
+    const gpuTotalPct = meanGpu((sample) => sample.total);
+    const gpuBreakdown = {
+      gpu3d: gpuPct,
+      copy: meanGpu((sample) => sample.copy),
+      compute: meanGpu((sample) => sample.compute),
+      video: meanGpu((sample) => sample.video),
+      other: meanGpu((sample) => sample.other),
+    };
 
     return {
       name,
@@ -446,6 +508,8 @@ try {
       cpuPct,
       gpuPct,
       gpuPeakPct,
+      gpuTotalPct,
+      gpuBreakdown,
       memoryMb,
       ...(hotspots ? { hotspots } : {}),
     };
@@ -490,6 +554,15 @@ try {
   );
   await sleep(700);
   results.push(await measure("背景星座静止", 3000));
+  await cdp!.send("Input.dispatchMouseEvent", {
+    type: "mouseMoved",
+    x: 720,
+    y: 450,
+    button: "none",
+    buttons: 0,
+  });
+  await sleep(700);
+  results.push(await measure("背景鼠标停留", 3000));
   results.push(
     await measure("背景轻尾流持续划动", 3000, () =>
       movePointer(3000, (t) => ({
@@ -504,7 +577,7 @@ try {
     url,
     timestamp: new Date().toISOString(),
     mode: vsync ? "vsync" : "unthrottled",
-    viewport: "1440x900@1",
+    viewport: `${width}x${height}@${dpr}`,
     gpuInfo,
     logicalCpuCount: navigator.hardwareConcurrency,
     scrollY,

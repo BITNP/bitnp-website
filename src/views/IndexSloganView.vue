@@ -37,6 +37,8 @@ interface ViewportSize {
 
 const RESIZE_DEBOUNCE_MS = 160;
 const TOOLBAR_HEIGHT_TOLERANCE = 140;
+const FRAME_INTERVAL_SECONDS = 1 / 60;
+const FRAME_INTERVAL_TOLERANCE_SECONDS = 0.004;
 
 const store = useHeroFluidStore();
 const canvasEl = ref<HTMLCanvasElement | null>(null);
@@ -49,6 +51,7 @@ let particles: PixelParticle[] | null = null;
 let artworkPromise: Promise<void> | null = null;
 let loopId: number | null = null;
 let lastFrameTime = 0;
+let frameAccumulator = 0;
 let destroyed = false;
 let resizeTimer: number | null = null;
 let lastViewportWidth = 1;
@@ -84,6 +87,7 @@ const stopLoop = (): void => {
   }
 
   lastFrameTime = 0;
+  frameAccumulator = 0;
 };
 
 const startLoop = (): void => {
@@ -92,6 +96,7 @@ const startLoop = (): void => {
   }
 
   lastFrameTime = 0;
+  frameAccumulator = 0;
 
   const tick = (now: number): void => {
     loopId = null;
@@ -104,9 +109,33 @@ const startLoop = (): void => {
       lastFrameTime = now;
     }
 
-    const dt = Math.min(0.25, Math.max(0, (now - lastFrameTime) / 1000));
+    const elapsed = Math.min(0.25, Math.max(0, (now - lastFrameTime) / 1000));
     lastFrameTime = now;
-    engine.update(dt);
+
+    // 不高于 60Hz 时逐帧更新并保留真实时间步长；高刷屏上按 60Hz 预算落帧，
+    // 与 main 的 60fps Matrix 背景保持同一运动采样预算，不再逐 rAF 无预算重绘。
+    if (elapsed >= FRAME_INTERVAL_SECONDS * 0.98) {
+      frameAccumulator = 0;
+      engine.update(elapsed);
+    } else {
+      frameAccumulator += elapsed;
+
+      if (frameAccumulator >= FRAME_INTERVAL_SECONDS - FRAME_INTERVAL_TOLERANCE_SECONDS) {
+        let steps = 0;
+
+        while (
+          frameAccumulator >= FRAME_INTERVAL_SECONDS - FRAME_INTERVAL_TOLERANCE_SECONDS &&
+          steps < 2
+        ) {
+          frameAccumulator -= FRAME_INTERVAL_SECONDS;
+          steps += 1;
+        }
+
+        frameAccumulator = Math.max(0, frameAccumulator);
+        engine.update(FRAME_INTERVAL_SECONDS * steps);
+      }
+    }
+
     loopId = window.requestAnimationFrame(tick);
   };
 
