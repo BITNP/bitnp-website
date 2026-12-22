@@ -1,4 +1,5 @@
 import { rgbToCss } from "./palette";
+import type { IntroParticleParams } from "./intro";
 import { createSeededRandom, type HeroPalette } from "./types";
 
 export const PIXEL_MASK_WIDTH = 280;
@@ -12,7 +13,7 @@ const R2_X = 0.7548776662466927;
 const R2_Y = 0.5698402909980532;
 const fraction = (value: number): number => value - Math.floor(value);
 
-export interface PixelParticle {
+export interface PixelParticle extends IntroParticleParams {
   /** 自身在 Slogan 采样网格中的位置。 */
   homeX: number;
   homeY: number;
@@ -37,6 +38,16 @@ export interface PixelMaskResult {
   mask: Uint8Array;
   count: number;
 }
+
+type SharedNodeFields = Pick<
+  PixelParticle,
+  | "ambientNormX"
+  | "ambientNormY"
+  | "orbitAmplitudeNorm"
+  | "orbitOmega"
+  | "orbitPhase"
+  | "nodeSizeNorm"
+>;
 
 export const countMaskPixels = (mask: Uint8Array): number => {
   let count = 0;
@@ -104,7 +115,7 @@ export const createPixelParticles = (mask: Uint8Array): PixelParticle[] => {
 
       const particleIndex = particles.length;
       const groupLeaderIndex = particleIndex - (particleIndex % PIXEL_NODE_STRIDE);
-      let leader: PixelParticle | undefined;
+      let leader: SharedNodeFields | undefined;
 
       if (particleIndex % PIXEL_NODE_STRIDE === 0) {
         nodeIndex += 1;
@@ -113,20 +124,12 @@ export const createPixelParticles = (mask: Uint8Array): PixelParticle[] => {
         const normY =
           0.045 + 0.91 * fraction(0.5 + (nodeIndex + 1) * R2_Y + (random() - 0.5) * 0.06);
         leader = {
-          homeX: 0,
-          homeY: 0,
           ambientNormX: normX,
           ambientNormY: normY,
           orbitAmplitudeNorm: 0.018 + random() * 0.045,
           orbitOmega: (random() < 0.5 ? -1 : 1) * (0.16 + random() * 0.42),
           orbitPhase: random() * Math.PI * 2,
           nodeSizeNorm: random(),
-          flightAngle: 0,
-          flightDistance: 0,
-          flightRate: 1,
-          fluidQ: 0,
-          driftX: 0,
-          driftY: 0,
         };
       } else {
         // 同组像素共享同一目标、轨道与节点大小，最终合成一个星座点。
@@ -142,6 +145,14 @@ export const createPixelParticles = (mask: Uint8Array): PixelParticle[] => {
       const radial = Math.atan2(homeY, homeX);
       const flightAngle = radial + (random() - 0.5) * 1.65;
       const radius = Math.hypot(homeX, homeY);
+      // 与 PR #25 一致的翼状扰动：让喷涌方向、距离、延迟和旋转围绕字形有节奏地变化。
+      const wing =
+        Math.sin(7 * radial + radius * 0.013) + 0.55 * Math.cos(11 * radial - radius * 0.019);
+      const introAngle = radial + 0.24 * wing + 0.27 * (random() - 0.5);
+      const introDistance = 76 + radius * 0.74 + random() * 125 + 22 * wing;
+      const introLag = random() * 0.32 + 0.055 * (1 + wing * 0.6);
+      const introSpin = 0.34 * wing + 0.34 * (random() - 0.5);
+      const introPhase = random() * Math.PI * 2;
 
       particles.push({
         homeX,
@@ -159,6 +170,11 @@ export const createPixelParticles = (mask: Uint8Array): PixelParticle[] => {
         fluidQ: random(),
         driftX: Math.fround(1.65 * Math.sin(random() * Math.PI * 2)),
         driftY: Math.fround(1.65 * Math.cos(random() * Math.PI * 2)),
+        introAngle,
+        introDistance,
+        introLag,
+        introSpin,
+        introPhase,
       });
     }
   }

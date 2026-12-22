@@ -8,6 +8,7 @@ import {
 } from "./pixels";
 import { AdaptivePixelFluid } from "./adaptiveFluid";
 import { ConstellationField, createConstellationConfig } from "./constellations";
+import { INTRO_DURATION, sampleIntro, type IntroSample } from "./intro";
 import {
   MorphTimeline,
   easeExplode,
@@ -39,6 +40,8 @@ export interface HeroFluidEngineOptions {
   palette: HeroPalette;
   tier: HeroQualityTier;
   initialPageProgress?: number;
+  /** 首次进入页面时是否播放从屏幕中心喷涌、旋绕并收回字形的入场动画（对齐 PR #25）。 */
+  playIntro?: boolean;
   resolveOrangeBand?: () => BackdropBand | null;
   onTierChange?: (tier: HeroQualityTier) => void;
 }
@@ -46,6 +49,7 @@ export interface HeroFluidEngineOptions {
 export interface EngineDebugSnapshot {
   tier: HeroQualityTier;
   morph: number;
+  introActive: boolean;
   links: number;
   frameTimeEmaMs: number;
   particles: number;
@@ -129,6 +133,7 @@ export class HeroFluidEngine {
   private readonly linkY: Float64Array;
   private readonly pointerLinkIndices = new Int32Array(POINTER_GRAB_MAX_LINKS);
   private readonly pointerLinkDistances = new Float64Array(POINTER_GRAB_MAX_LINKS);
+  private readonly introSample: IntroSample = { x: 0, y: 0, sizeUnits: 4.56, visible: true };
   private readonly restColor: number;
   private readonly starCss: string;
   private readonly starOnOrangeCss: string;
@@ -172,6 +177,8 @@ export class HeroFluidEngine {
   private pageProgress: number;
   private previousPageProgress: number;
   private elapsed = 0;
+  private readonly playIntro: boolean;
+  private introElapsed = 0;
   private disposed = false;
   private simulationResting = false;
   private frameTimeEmaMs = 16.7;
@@ -215,6 +222,9 @@ export class HeroFluidEngine {
     this.resolveOrangeBand = options.resolveOrangeBand;
     this.pageProgress = clamp(options.initialPageProgress ?? 0, 0, 1);
     this.previousPageProgress = this.pageProgress;
+    this.playIntro = options.playIntro ?? false;
+    // 中途进入（例如从后续区块回到首屏）不再重复入场动画。
+    this.introElapsed = this.pageProgress > 0 || !this.playIntro ? INTRO_DURATION : 0;
     this.timeline = new MorphTimeline(this.pageProgress);
     this.flow = new AdaptivePixelFluid(
       this.particles.map((particle) => ({
@@ -322,8 +332,17 @@ export class HeroFluidEngine {
     return this.nodeCount;
   }
 
+  get introActive(): boolean {
+    return this.playIntro && this.introElapsed < INTRO_DURATION;
+  }
+
   setPageProgress(progress: number): void {
     this.pageProgress = clamp(progress, 0, 1);
+
+    // 一旦离开首屏就结束入场动画，回程时直接呈现完整字形。
+    if (this.pageProgress > 0) {
+      this.introElapsed = INTRO_DURATION;
+    }
   }
 
   clearPointer(): void {
@@ -336,6 +355,11 @@ export class HeroFluidEngine {
   }
 
   setPointerSample(clientX: number, clientY: number): void {
+    // 入场飞行期间不接受鼠标施力，避免粒子中途偏离喷涌与收回轨迹。
+    if (this.introActive) {
+      return;
+    }
+
     const now = performance.now() / 1000;
 
     if (isHeroPointerPhase(this.pageProgress)) {
@@ -402,6 +426,11 @@ export class HeroFluidEngine {
 
     const particleDt = clamp(rawDt, 0, 0.25);
     this.elapsed += particleDt;
+
+    if (this.introElapsed < INTRO_DURATION) {
+      this.introElapsed = Math.min(INTRO_DURATION, this.introElapsed + particleDt);
+    }
+
     const deltaProgress = this.pageProgress - this.previousPageProgress;
     const direction: TurnDirection =
       deltaProgress > 0.00002 ? 1 : deltaProgress < -0.00002 ? -1 : 0;
@@ -430,6 +459,7 @@ export class HeroFluidEngine {
     if (
       this.pageProgress <= 0 &&
       morph === 0 &&
+      this.introElapsed >= INTRO_DURATION &&
       this.flow.life === 0 &&
       !this.hasWakeMotion &&
       this.constellations.activeCount === 0
@@ -565,6 +595,7 @@ export class HeroFluidEngine {
     // 首屏静息/搅动阶段没有飞行与星座，按统一方块半径直接写像素缓冲。
     if (
       morph === 0 &&
+      this.introElapsed >= INTRO_DURATION &&
       !this.hasWakeMotion &&
       this.constellations.activeCount === 0 &&
       !allowNewLinks &&
@@ -687,6 +718,7 @@ export class HeroFluidEngine {
     this.hasWakeMotion = anyWakeMotion;
 
     const allConverged = morph >= 1;
+    const introActive = morph === 0 && this.introElapsed < INTRO_DURATION;
 
     if (allConverged) {
       // 全部像素已收敛到星座节点，只有组长参与连线位置写回，不再扫描全部像素。
@@ -722,7 +754,25 @@ export class HeroFluidEngine {
           let sizeCss = restSizeCss;
           let shape = 0;
 
-          if (localProgress >= 1) {
+          if (introActive) {
+            // 首次入场复现 PR #25：像素延迟出现、从中央喷涌旋绕，再非线性收回字形位置。
+            sampleIntro(
+              this.introSample,
+              particle.homeX,
+              particle.homeY,
+              this.introElapsed,
+              particle.fluidQ,
+              particle,
+            );
+
+            if (!this.introSample.visible) {
+              continue;
+            }
+
+            x = this.introSample.x;
+            y = this.introSample.y;
+            sizeCss = this.introSample.sizeUnits * logoScale;
+          } else if (localProgress >= 1) {
             // 同组像素最终合并成一个星座节点，只绘制组长。
             if (!isLeader) {
               continue;
@@ -1105,6 +1155,7 @@ export class HeroFluidEngine {
     return {
       tier: this.tier,
       morph: this.timeline.value,
+      introActive: this.introActive,
       links: this.constellations.activeCount,
       frameTimeEmaMs: this.frameTimeEmaMs,
       particles: this.particles.length,

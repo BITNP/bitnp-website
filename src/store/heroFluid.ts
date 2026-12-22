@@ -10,6 +10,7 @@ export const useHeroFluidStore = defineStore("heroFluid", () => {
   const fallbackReason = ref<HeroFallbackReason>("none");
   const engineReady = ref(false);
   const qualityTier = ref<HeroQualityTier>("high");
+  const introPlayed = ref(false);
 
   const motionEnabled = computed<boolean>(() => {
     return !reducedMotion.value && fallbackReason.value === "none";
@@ -46,6 +47,16 @@ export const useHeroFluidStore = defineStore("heroFluid", () => {
     engineReady.value = ready;
   };
 
+  /** 每次页面加载只允许播放一次首屏入场动画，重建引擎不再重播。 */
+  const consumeIntro = (): boolean => {
+    if (introPlayed.value) {
+      return false;
+    }
+
+    introPlayed.value = true;
+    return true;
+  };
+
   const setFallback = (reason: Exclude<HeroFallbackReason, "none">): void => {
     fallbackReason.value = reason;
     engineReady.value = false;
@@ -61,12 +72,14 @@ export const useHeroFluidStore = defineStore("heroFluid", () => {
     fallbackReason,
     engineReady,
     qualityTier,
+    introPlayed,
     motionEnabled,
     initializeEnvironment,
     setReducedMotion,
     setCoarsePointer,
     setQualityTier,
     setEngineReady,
+    consumeIntro,
     setFallback,
     clearFallback,
   };

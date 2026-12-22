@@ -105,7 +105,7 @@ const createContext = () => {
   return { context, drawCalls };
 };
 
-const createTestEngine = (particleCount = 620) => {
+const createTestEngine = (particleCount = 620, playIntro = false) => {
   const particles = createPixelParticles(makeMask(particleCount));
   const { context, drawCalls } = createContext();
   const canvas = document.createElement("canvas");
@@ -122,6 +122,7 @@ const createTestEngine = (particleCount = 620) => {
       { r: 255, g: 243, b: 222 },
     ),
     tier: "high",
+    playIntro,
   });
 
   return { engine, drawCalls };
@@ -214,6 +215,32 @@ describe("HeroFluidEngine 分组星座", () => {
     expect(dirtyRect.width * dirtyRect.height).toBeLessThan(
       dirtyRect.canvasWidth * dirtyRect.canvasHeight,
     );
+    engine.dispose();
+  });
+
+  it("首次入场时像素从屏幕中心喷涌落位，结束后回到静息路径", () => {
+    const { engine, drawCalls } = createTestEngine(620, true);
+    expect(engine.getDebugSnapshot().introActive).toBe(true);
+    engine.update(1 / 60);
+    const firstRect = drawCalls.dirtyRects[drawCalls.dirtyRects.length - 1]!;
+    expect(firstRect.width).toBeGreaterThan(0);
+    expect(firstRect.width).toBeLessThan(220);
+
+    for (let frame = 0; frame < 180; frame += 1) {
+      engine.update(1 / 60);
+    }
+
+    expect(engine.introActive).toBe(false);
+    expect(engine.getDebugSnapshot().introActive).toBe(false);
+    const settledRect = drawCalls.dirtyRects[drawCalls.dirtyRects.length - 1]!;
+    expect(settledRect.width).toBeGreaterThan(firstRect.width * 3);
+    engine.dispose();
+  });
+
+  it("未启用入场动画时直接呈现首屏字形", () => {
+    const { engine } = createTestEngine();
+    expect(engine.introActive).toBe(false);
+    expect(engine.getDebugSnapshot().introActive).toBe(false);
     engine.dispose();
   });
 

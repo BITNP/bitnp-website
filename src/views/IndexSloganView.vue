@@ -210,6 +210,7 @@ const setupEngine = (): void => {
       particles,
       palette: readHeroPalette(),
       tier: store.qualityTier,
+      playIntro: store.consumeIntro(),
       initialPageProgress: currentPageProgress,
       resolveOrangeBand,
       onTierChange: (tier) => store.setQualityTier(tier),
