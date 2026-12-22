@@ -55,6 +55,7 @@ interface PulseDurations {
 
 const props = withDefaults(
   defineProps<{
+    active?: boolean;
     darkDownDuration?: number;
     lightUpDuration?: number;
     matrixSpeed?: number;
@@ -62,6 +63,7 @@ const props = withDefaults(
     spreadSpeed?: number;
   }>(),
   {
+    active: true,
     darkDownDuration: 0.62,
     lightUpDuration: 0.24,
     matrixSpeed: 1,
@@ -95,6 +97,7 @@ let reducedMotionQuery: MediaQueryList | null = null;
 let themeObserver: MutationObserver | null = null;
 
 let supportsReducedMotion = false;
+let isActive = true;
 let isInViewport = true;
 let pageVisible = true;
 let previousTimestamp = 0;
@@ -265,6 +268,7 @@ const resolveMatrixColors = (): MatrixColors => {
 
 const refreshModelColors = (runtimeModel: MatrixModel): void => {
   runtimeModel.colors = resolveMatrixColors();
+  redrawBaseGrid(runtimeModel);
 };
 
 const drawBaseGlyph = (runtimeModel: MatrixModel, cellIndex: number): void => {
@@ -466,7 +470,6 @@ const drawFrame = (): void => {
   const durations = getPulseDurations(state.config, speed);
   const { activeCells, baseCanvas, cellSizePx, colors, columns, fontSizePx, glyphs, phase } = state;
 
-  redrawBaseGrid(state);
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.drawImage(baseCanvas, 0, 0);
 
@@ -476,6 +479,7 @@ const drawFrame = (): void => {
 
   ctx.font = `${fontSizePx}px "JetBrains Mono", "Fira Mono", "SFMono-Regular", monospace`;
   ctx.textBaseline = "top";
+  ctx.fillStyle = `rgba(${colors.litRgb[0]}, ${colors.litRgb[1]}, ${colors.litRgb[2]}, 0.92)`;
 
   for (let index = 0; index < activeCells.length; index += 1) {
     const cellIndex = activeCells[index] ?? 0;
@@ -489,7 +493,6 @@ const drawFrame = (): void => {
     const row = Math.floor(cellIndex / columns);
     const glyph = glyphs[cellIndex] ?? "#";
 
-    ctx.fillStyle = `rgba(${colors.litRgb[0]}, ${colors.litRgb[1]}, ${colors.litRgb[2]}, 0.92)`;
     ctx.fillText(glyph, column * cellSizePx, row * cellSizePx);
   }
 
@@ -559,6 +562,7 @@ const stepMatrix = (deltaSeconds: number): void => {
 
     if (randomUnit(state) < litHideChance) {
       glyphVisible[cellIndex] = false;
+      drawBaseGlyph(state, cellIndex);
       cellState[cellIndex] = INACTIVE;
       phase[cellIndex] = 0;
       emitted[cellIndex] = 0;
@@ -612,6 +616,7 @@ const stepMatrix = (deltaSeconds: number): void => {
     }
 
     glyphVisible[cellIndex] = false;
+    drawBaseGlyph(state, cellIndex);
   }
 
   state.spreadCarry += deltaSeconds;
@@ -650,7 +655,7 @@ const stepMatrix = (deltaSeconds: number): void => {
 
 const shouldAnimate = (): boolean => {
   const speed = getSpeed();
-  return !supportsReducedMotion && pageVisible && isInViewport && speed > 0;
+  return isActive && !supportsReducedMotion && pageVisible && isInViewport && speed > 0;
 };
 
 const animationLoop = (timestamp: number): void => {
@@ -715,6 +720,7 @@ onMounted(() => {
   }
 
   rebuildModel();
+  isActive = props.active;
   drawFrame();
 
   reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -770,6 +776,20 @@ watch(
     if (getSpeed() <= 0) {
       stopAnimation();
       drawFrame();
+      return;
+    }
+
+    scheduleAnimation();
+  },
+);
+
+watch(
+  () => props.active,
+  (active: boolean) => {
+    isActive = active;
+
+    if (!isActive) {
+      stopAnimation();
       return;
     }
 

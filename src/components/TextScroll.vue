@@ -1,16 +1,17 @@
 <template>
   <div ref="containerRef" class="container">
     <span class="sr-only">{{ props.text }}</span>
-    <span
-      v-for="offset in textOffsets"
-      :key="offset"
-      class="text"
-      :class="offset === 0 ? 'solid' : 'stroke'"
-      :style="getTextStyle(offset)"
-      aria-hidden="true"
-    >
-      {{ props.text }}
-    </span>
+    <div class="text-stage" aria-hidden="true">
+      <span
+        v-for="offset in textOffsets"
+        :key="offset"
+        class="text"
+        :class="offset === 0 ? 'solid' : 'stroke'"
+        :style="getTextStyle(offset)"
+      >
+        {{ props.text }}
+      </span>
+    </div>
   </div>
 </template>
 
@@ -199,9 +200,28 @@ onBeforeUnmount(() => {
   position: relative;
   width: 100vw;
   height: 20vh;
-  overflow: hidden;
+}
+
+.container::before {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
 
   background: var(--bg);
+  transform: translate3d(0, var(--page-shift, 0px), 0);
+
+  content: "";
+  pointer-events: none;
+}
+
+.text-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+
+  overflow: hidden;
+  transform: translate3d(0, var(--page-shift, 0px), 0);
+  pointer-events: none;
 }
 
 .text {

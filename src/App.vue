@@ -12,7 +12,7 @@ body {
   margin: 0;
   padding: 0;
   height: min(100dvh, 100vh);
-  width: min(100dvw, 100vw);
+  width: 100%;
   font-family: "Inter", "Helvetica Neue", "Segoe UI", sans-serif;
   font-weight: 600;
 
@@ -38,6 +38,10 @@ body {
   --hero-shift: 0px;
   --hero-glow: 0;
   --ring: rgba(var(--bg-rgb), 0.95);
+
+  --hero-star: rgb(188, 92, 42);
+  --hero-constellation-line: rgb(143, 73, 38);
+  --hero-star-on-orange: rgb(255, 243, 222);
 
   --surface: rgba(var(--white-rgb), 0.88);
   --surface-accent: rgba(var(--accent-rgb), 0.1);

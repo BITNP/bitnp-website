@@ -256,13 +256,25 @@ defineExpose<IndexIntroViewExposed>({
 <style scoped>
 .view-shell {
   position: relative;
-  overflow: hidden;
+  overflow: visible;
 
-  background: rgba(var(--accent-rgb), 0.9);
   color: rgb(var(--white-rgb));
 
   font-size: 16px;
   line-height: 1.5;
+}
+
+/* 底色与正文拆成两层，让固定星座画布位于底色之上、正文之下。 */
+.view-shell::after {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+
+  background: rgba(var(--accent-rgb), 0.9);
+  transform: translate3d(0, var(--page-shift, 0px), 0);
+
+  content: "";
+  pointer-events: none;
 }
 
 .view-shell::before {
@@ -285,9 +297,14 @@ defineExpose<IndexIntroViewExposed>({
 }
 
 .layout-container {
+  position: relative;
+  z-index: 3;
+
   margin: 0 auto;
   padding: 24px;
   max-width: 1024px;
+
+  transform: translate3d(0, var(--page-shift, 0px), 0);
 }
 
 .main-layout {
